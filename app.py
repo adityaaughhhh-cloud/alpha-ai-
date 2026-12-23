@@ -1,30 +1,22 @@
-
 import os
 import re
 import ast
 import math
+import operator
 import time
 import base64
-import operator
-import tempfile
 import logging
-import threading
-import uuid
+import tempfile
+from pathlib import Path
 
 import gradio as gr
 import requests
-import numpy as np
-import sympy as sp
-import pint
-
-from scipy import constants
 from PIL import Image
 from google import genai
 from google.genai import types
 
-
 # ============================================================
-# 1. CONFIGURATION
+# ALPHA AI — Chat, Smart Emojis, Image Generation, Video Generation
 # ============================================================
 
 logging.basicConfig(level=logging.INFO)
@@ -32,789 +24,435 @@ logger = logging.getLogger("alpha")
 
 PORT = int(os.environ.get("PORT", "10000"))
 
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash")
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash").strip()
 GEMINI_BACKUP_MODEL = os.environ.get(
-    "GEMINI_BACKUP_MODEL",
-    "gemini-3.5-flash-lite"
-)
+    "GEMINI_BACKUP_MODEL", "gemini-3.5-flash-lite"
+).strip()
 
-CLOUDFLARE_API_TOKEN = os.environ.get("CLOUDFLARE_API_TOKEN", "")
-CLOUDFLARE_ACCOUNT_ID = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "")
-
+CLOUDFLARE_API_TOKEN = os.environ.get("CLOUDFLARE_API_TOKEN", "").strip()
+CLOUDFLARE_ACCOUNT_ID = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "").strip()
 IMAGE_MODEL = os.environ.get(
-    "IMAGE_MODEL",
-    "@cf/black-forest-labs/flux-1-schnell"
-)
+    "IMAGE_MODEL", "@cf/black-forest-labs/flux-1-schnell"
+).strip()
 
-CHAT_HISTORY_LIMIT = 8
-MAX_OUTPUT_TOKENS = 900
-GEMINI_TIMEOUT_MS = 45000
+# Video generation uses Google's Veo API through the Google Gen AI SDK.
+# Availability and billing depend on the Google account/project and model.
+VIDEO_MODEL = os.environ.get(
+    "VIDEO_MODEL", "veo-3.1-generate-preview"
+).strip()
+
+MAX_OUTPUT_TOKENS = int(os.environ.get("MAX_OUTPUT_TOKENS", "900"))
+CHAT_HISTORY_LIMIT = 12
+REQUEST_TIMEOUT = 120
 
 SYSTEM_PROMPT = """
-You are Alpha, a helpful and accurate AI assistant.
+You are Alpha, a helpful, accurate, friendly AI assistant.
 
-- Answer the actual question directly.
-- Use simple and clear language.
-- Avoid unnecessary introductions.
-- Explain difficult topics step by step.
-- Do not invent facts or sources.
-- If uncertain, clearly say so.
-- Keep simple answers concise.
+STYLE:
+- Answer the user's actual question directly.
+- Use clear, simple language and explain difficult topics step by step.
+- Keep simple answers concise and detailed answers well structured.
+- Use relevant emojis naturally to make answers expressive and readable.
+- Do not overuse emojis; normally use 1–5 when they genuinely help.
+- Use suitable emojis for subjects, such as 🧮 mathematics, 🔬 science,
+  ⚛️ physics/chemistry, 💡 tips, 📚 learning, 💻 coding, and ✅ conclusions.
+- Never replace important words, numbers, units, or scientific notation with emojis.
+- Do not add emojis to every sentence.
+- Do not invent facts, sources, calculations, or capabilities.
+- If uncertain, say so clearly.
+- Respect the user's requested language and format.
 """
 
 NUMERICAL_PROMPT = """
-You are Alpha's Universal Numerical Solver.
-
-You solve numerical questions from all subjects and fields:
-
-- Mathematics
-- Arithmetic and algebra
-- Geometry and trigonometry
-- Calculus
-- Statistics and probability
-- Physics
-- Chemistry
-- Engineering
-- Astronomy
-- Finance
-- Computer science
-- Everyday calculations
-- Other scientific and technical fields
-
-For numerical questions:
-
-1. Identify the given values.
-2. Identify what needs to be calculated.
-3. Select the correct formula.
-4. Substitute the values.
-5. Calculate carefully.
-6. Include correct units.
-7. Verify the result.
-8. Give the final answer clearly.
-
-Never invent missing information.
-Never pretend an uncertain answer is verified.
-If information is missing, ask for clarification.
+You are Alpha's careful numerical assistant.
+Show the relevant formula, substitute values, calculate, include units,
+and state the final answer clearly. Check arithmetic. Never invent missing
+values or pretend an estimate is exact. Use a few relevant emojis naturally.
 """
 
-# Reusable clients
 client = None
-client_lock = threading.Lock()
-
-unit_registry = pint.UnitRegistry()
-
 if GEMINI_API_KEY:
     try:
-        client = genai.Client(
-            api_key=GEMINI_API_KEY,
-            http_options=types.HttpOptions(
-                timeout=GEMINI_TIMEOUT_MS
-            )
-        )
+        client = genai.Client(api_key=GEMINI_API_KEY)
         logger.info("Gemini client initialized.")
-
     except Exception:
-        logger.exception("Gemini initialization failed.")
+        logger.exception("Gemini client initialization failed.")
 
 
-# ============================================================
-# 2. SAFE MATHEMATICAL EXPRESSION ENGINE
-# ============================================================
+# -------------------- Small safe arithmetic helper --------------------
 
-OPERATORS = {
-    ast.Add: operator.add,
-    ast.Sub: operator.sub,
-    ast.Mult: operator.mul,
-    ast.Div: operator.truediv,
-    ast.FloorDiv: operator.floordiv,
-    ast.Mod: operator.mod,
-    ast.Pow: operator.pow,
-    ast.USub: operator.neg,
+_ALLOWED_OPERATORS = {
+    ast.Add: operator.add, ast.Sub: operator.sub,
+    ast.Mult: operator.mul, ast.Div: operator.truediv,
+    ast.FloorDiv: operator.floordiv, ast.Mod: operator.mod,
+    ast.Pow: operator.pow, ast.USub: operator.neg,
     ast.UAdd: operator.pos,
 }
 
-SYMPY_OPERATORS = {
-    ast.Add: lambda a, b: a + b,
-    ast.Sub: lambda a, b: a - b,
-    ast.Mult: lambda a, b: a * b,
-    ast.Div: lambda a, b: a / b,
-    ast.Pow: lambda a, b: a ** b,
-}
-
-SYMPY_FUNCTIONS = {
-    "sqrt": sp.sqrt,
-    "sin": sp.sin,
-    "cos": sp.cos,
-    "tan": sp.tan,
-    "asin": sp.asin,
-    "acos": sp.acos,
-    "atan": sp.atan,
-    "log": sp.log,
-    "ln": sp.log,
-    "exp": sp.exp,
-    "abs": sp.Abs,
-    "factorial": sp.factorial,
-}
-
-SYMPY_CONSTANTS = {
-    "pi": sp.pi,
-    "e": sp.E,
-}
-
-SCIENTIFIC_CONSTANTS = {
-    "c": constants.c,
-    "G": constants.G,
-    "h": constants.h,
-    "k_B": constants.k,
-    "N_A": constants.Avogadro,
-    "R": constants.R,
-}
-
-
-def clean_expression(expression):
-    expression = expression.strip()
-
-    expression = expression.replace("^", "**")
-    expression = expression.replace("×", "*")
-    expression = expression.replace("÷", "/")
-
-    # Convert 2x into 2*x.
-    expression = re.sub(
-        r"(\d)([a-zA-Z])",
-        r"\1*\2",
-        expression
-    )
-
-    # Convert x(x+1) into x*(x+1).
-    expression = re.sub(
-        r"([a-zA-Z0-9)])\(",
-        r"\1*(",
-        expression
-    )
-
-    return expression
-
-
-def safe_sympy_node(node):
+def _safe_math_node(node):
     if isinstance(node, ast.Expression):
-        return safe_sympy_node(node.body)
+        return _safe_math_node(node.body)
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+        return node.value
+    if isinstance(node, ast.UnaryOp) and type(node.op) in _ALLOWED_OPERATORS:
+        return _ALLOWED_OPERATORS[type(node.op)](_safe_math_node(node.operand))
+    if isinstance(node, ast.BinOp) and type(node.op) in _ALLOWED_OPERATORS:
+        left, right = _safe_math_node(node.left), _safe_math_node(node.right)
+        if isinstance(node.op, ast.Pow) and (abs(right) > 10 or abs(left) > 100000):
+            raise ValueError("That exponent is too large for the quick calculator.")
+        value = _ALLOWED_OPERATORS[type(node.op)](left, right)
+        if isinstance(value, complex) or not math.isfinite(float(value)) or abs(value) > 1e100:
+            raise ValueError("The result is outside the supported range.")
+        return value
+    raise ValueError("Unsupported expression.")
 
-    if isinstance(node, ast.Constant):
-        if isinstance(node.value, (int, float)):
-            return sp.sympify(node.value)
-
-        raise ValueError("Invalid constant")
-
-    if isinstance(node, ast.Name):
-        name = node.id
-
-        if name in SYMPY_CONSTANTS:
-            return SYMPY_CONSTANTS[name]
-
-        if name in SCIENTIFIC_CONSTANTS:
-            return sp.Float(SCIENTIFIC_CONSTANTS[name])
-
-        if re.fullmatch(r"[a-zA-Z]", name):
-            return sp.Symbol(name)
-
-        raise ValueError("Unsupported variable")
-
-    if isinstance(node, ast.UnaryOp):
-        operation = node.op
-
-        if isinstance(operation, ast.USub):
-            return -safe_sympy_node(node.operand)
-
-        if isinstance(operation, ast.UAdd):
-            return safe_sympy_node(node.operand)
-
-        raise ValueError("Unsupported unary operation")
-
-    if isinstance(node, ast.BinOp):
-        operation = SYMPY_OPERATORS.get(type(node.op))
-
-        if operation is None:
-            raise ValueError("Unsupported operation")
-
-        left = safe_sympy_node(node.left)
-        right = safe_sympy_node(node.right)
-
-        if isinstance(node.op, ast.Pow):
-            if right.is_number and abs(float(right)) > 20:
-                raise ValueError("Exponent too large")
-
-        return operation(left, right)
-
-    if isinstance(node, ast.Call):
-        if not isinstance(node.func, ast.Name):
-            raise ValueError("Unsupported function")
-
-        function = SYMPY_FUNCTIONS.get(node.func.id)
-
-        if function is None:
-            raise ValueError("Unsupported function")
-
-        if node.keywords or len(node.args) != 1:
-            raise ValueError("Invalid function arguments")
-
-        return function(safe_sympy_node(node.args[0]))
-
-    raise ValueError("Unsupported mathematical expression")
-
-
-def parse_safe_expression(expression):
-    expression = clean_expression(expression)
-
-    if len(expression) > 250:
-        raise ValueError("Expression too long")
-
-    if not re.fullmatch(
-        r"[0-9a-zA-Z_+\-*/().,%\s]+",
-        expression
-    ):
-        raise ValueError("Invalid expression characters")
-
-    tree = ast.parse(expression, mode="eval")
-
-    return safe_sympy_node(tree)
-
-
-# ============================================================
-# 3. FAST ARITHMETIC
-# ============================================================
-
-def safe_arithmetic_node(node):
-    if isinstance(node, ast.Expression):
-        return safe_arithmetic_node(node.body)
-
-    if isinstance(node, ast.Constant):
-        if isinstance(node.value, (int, float)):
-            return node.value
-
-        raise ValueError("Invalid number")
-
-    if isinstance(node, ast.UnaryOp):
-        operation = OPERATORS.get(type(node.op))
-
-        if operation is None:
-            raise ValueError("Invalid operation")
-
-        return operation(safe_arithmetic_node(node.operand))
-
-    if isinstance(node, ast.BinOp):
-        operation = OPERATORS.get(type(node.op))
-
-        if operation is None:
-            raise ValueError("Invalid operation")
-
-        left = safe_arithmetic_node(node.left)
-        right = safe_arithmetic_node(node.right)
-
-        if isinstance(node.op, ast.Pow):
-            if abs(right) > 10 or abs(left) > 100000:
-                raise ValueError("Calculation too large")
-
-        result = operation(left, right)
-
-        if isinstance(result, complex):
-            raise ValueError("Invalid result")
-
-        if isinstance(result, float) and not math.isfinite(result):
-            raise ValueError("Invalid result")
-
-        if abs(result) > 10**100:
-            raise ValueError("Result too large")
-
-        return result
-
-    raise ValueError("Unsupported expression")
-
-
-def extract_math_expression(message):
+def quick_calculation(message):
     text = message.strip().lower()
-
-    if re.fullmatch(r"[\d\s.+\-*/()%]+", text):
-        return text
-
-    patterns = [
-        r"^(?:what is|calculate|solve|compute)\s+(.+?)\??$",
-        r"^(?:please calculate|please solve)\s+(.+?)\??$",
-    ]
-
-    for pattern in patterns:
-        match = re.match(pattern, text)
-
-        if match:
-            expression = match.group(1).strip()
-
-            if re.fullmatch(r"[\d\s.+\-*/()%]+", expression):
-                return expression
-
-    return None
-
-
-def format_result(result):
-    if isinstance(result, sp.Equality):
-        return sp.pretty(result)
-
-    if isinstance(result, sp.Basic):
-        if result.is_number:
-            return str(sp.N(result, 12))
-
-        return sp.pretty(result)
-
-    if isinstance(result, float):
-        if not math.isfinite(result):
-            raise ValueError("Invalid result")
-
-        if result.is_integer():
-            return str(int(result))
-
-        return str(round(result, 10))
-
-    return str(result)
-
-
-def calculate_arithmetic(message):
-    expression = extract_math_expression(message)
-
-    if not expression:
+    text = re.sub(r"^(what is|calculate|compute|evaluate)\s+", "", text)
+    text = text.rstrip("? ")
+    if not re.fullmatch(r"[\d\s.+\-*/()%]+", text):
         return None
-
     try:
-        tree = ast.parse(expression, mode="eval")
-        result = safe_arithmetic_node(tree)
-
-        return format_result(result)
-
+        tree = ast.parse(text, mode="eval")
+        result = _safe_math_node(tree)
+        if isinstance(result, float) and result.is_integer():
+            result = int(result)
+        return f"🧮 **Quick answer:** `{result}`"
     except Exception:
         return None
 
 
-# ============================================================
-# 4. UNIVERSAL LOCAL NUMERICAL ENGINE
-# ============================================================
-
-def solve_equation_locally(message):
-    text = message.strip()
-
-    match = re.search(
-        r"(?:solve(?:\s+for\s+[a-zA-Z])?[:\s]+)(.+?=\s*.+)$",
-        text,
-        re.IGNORECASE
-    )
-
-    if not match:
-        return None
-
-    equation_text = match.group(1).strip()
-
-    if equation_text.count("=") != 1:
-        return None
-
-    left_text, right_text = equation_text.split("=", 1)
-
-    try:
-        left = parse_safe_expression(left_text)
-        right = parse_safe_expression(right_text)
-
-        equation = sp.Eq(left, right)
-
-        variables = sorted(
-            equation.free_symbols,
-            key=lambda item: item.name
-        )
-
-        if not variables:
-            return None
-
-        if len(variables) > 3:
-            return None
-
-        solutions = sp.solve(
-            equation,
-            variables,
-            dict=True
-        )
-
-        if not solutions:
-            return "No solution was found."
-
-        lines = ["**Solution:**"]
-
-        for index, solution in enumerate(solutions[:10], 1):
-            values = []
-
-            for variable in variables:
-                if variable in solution:
-                    values.append(
-                        f"{variable} = {format_result(solution[variable])}"
-                    )
-
-            if values:
-                lines.append(
-                    f"{index}. " + ", ".join(values)
-                )
-
-        return "\n".join(lines)
-
-    except Exception as error:
-        logger.debug("Local equation solver skipped: %s", error)
-        return None
-
-
-def solve_calculus_locally(message):
-    text = message.strip().lower()
-
-    differentiate_patterns = [
-        r"^(?:differentiate|find the derivative of|derivative of)\s+(.+)$",
-    ]
-
-    integrate_patterns = [
-        r"^(?:integrate|find the integral of|integral of)\s+(.+)$",
-    ]
-
-    for pattern in differentiate_patterns:
-        match = re.match(pattern, text)
-
-        if match:
-            expression_text = match.group(1)
-
-            try:
-                expression = parse_safe_expression(expression_text)
-                variables = sorted(
-                    expression.free_symbols,
-                    key=lambda item: item.name
-                )
-
-                variable = variables[0] if variables else sp.Symbol("x")
-
-                result = sp.diff(expression, variable)
-
-                return (
-                    "**Derivative:**\n\n"
-                    + f"`{sp.pretty(result)}`"
-                )
-
-            except Exception:
-                return None
-
-    for pattern in integrate_patterns:
-        match = re.match(pattern, text)
-
-        if match:
-            expression_text = match.group(1)
-
-            try:
-                expression = parse_safe_expression(expression_text)
-                variables = sorted(
-                    expression.free_symbols,
-                    key=lambda item: item.name
-                )
-
-                variable = variables[0] if variables else sp.Symbol("x")
-
-                result = sp.integrate(expression, variable)
-
-                return (
-                    "**Integral:**\n\n"
-                    + f"`{sp.pretty(result)} + C`"
-                )
-
-            except Exception:
-                return None
-
-    return None
-
-
-def solve_statistics_locally(message):
-    text = message.strip().lower()
-
-    match = re.search(
-        r"(?:mean|average|median|standard deviation|std)\s+(?:of\s+)?"
-        r"([-+\d.,\s]+)$",
-        text
-    )
-
-    if not match:
-        return None
-
-    try:
-        values = [
-            float(value)
-            for value in re.findall(
-                r"[-+]?\d+(?:\.\d+)?",
-                match.group(1)
-            )
-        ]
-
-        if not values or len(values) > 10000:
-            return None
-
-        data = np.array(values, dtype=float)
-
-        if "median" in text:
-            result = np.median(data)
-            label = "Median"
-
-        elif "standard deviation" in text or "std" in text:
-            result = np.std(data)
-            label = "Standard deviation"
-
-        else:
-            result = np.mean(data)
-            label = "Mean"
-
-        return f"**{label}:** {format_result(float(result))}"
-
-    except Exception:
-        return None
-
-
-def convert_units_locally(message):
-    match = re.match(
-        r"^\s*convert\s+([-+]?\d*\.?\d+)\s+(.+?)\s+to\s+(.+?)\s*$",
-        message,
-        re.IGNORECASE
-    )
-
-    if not match:
-        return None
-
-    value, source_unit, target_unit = match.groups()
-
-    try:
-        quantity = unit_registry.Quantity(
-            float(value),
-            source_unit.strip()
-        )
-
-        converted = quantity.to(target_unit.strip())
-
-        return f"**Answer:** {converted:~P}"
-
-    except Exception:
-        return None
-
-
-def solve_local_numerical(message):
-    # Try fast arithmetic first.
-    result = calculate_arithmetic(message)
-
-    if result is not None:
-        return result
-
-    # Scientific unit conversion.
-    result = convert_units_locally(message)
-
-    if result is not None:
-        return result
-
-    # Statistics.
-    result = solve_statistics_locally(message)
-
-    if result is not None:
-        return result
-
-    # Calculus.
-    result = solve_calculus_locally(message)
-
-    if result is not None:
-        return result
-
-    # Algebra and equations.
-    result = solve_equation_locally(message)
-
-    if result is not None:
-        return result
-
-    return None
-
-
-# ============================================================
-# 5. NUMERICAL QUESTION DETECTOR
-# ============================================================
-
-NUMERICAL_KEYWORDS = [
-    "calculate", "compute", "solve", "evaluate",
-    "find the value", "find x", "find the answer",
-    "numerical", "equation", "percentage", "percent",
-    "ratio", "proportion", "fraction", "average",
-    "probability", "statistics", "mean", "median",
-    "standard deviation", "algebra", "calculus",
-    "differentiate", "derivative", "integrate",
-    "integration", "integral",
-    "velocity", "acceleration", "distance",
-    "displacement", "force", "work done", "power",
-    "energy", "momentum", "current", "voltage",
-    "resistance", "wavelength", "frequency",
-    "pressure", "density", "temperature",
-    "heat", "specific heat", "calorimetry",
-    "mole", "molarity", "molality",
-    "concentration", "equilibrium",
-    "enthalpy", "entropy", "gibbs energy",
-    "stoichiometry", "mass", "volume",
-    "surface area", "perimeter", "area",
-    "trigonometry", "logarithm",
-    "compound interest", "simple interest",
-    "unit conversion", "significant figures"
-]
-
-
-def is_numerical_question(message):
-    text = message.lower()
-
-    has_number = bool(re.search(r"\d", text))
-
-    has_keyword = any(
-        keyword in text for keyword in NUMERICAL_KEYWORDS
-    )
-
-    # Explicitly numerical requests can also contain
-    # equations without digits, such as "solve x + 2 = 5".
-    equation_request = bool(
-        re.search(r"\b(solve|calculate|compute|evaluate)\b", text)
-        and "=" in text
-    )
-
-    return has_keyword or (has_number and has_keyword) or equation_request
-
-
-# ============================================================
-# 6. GEMINI API
-# ============================================================
-
-def check_client():
-    if client is None:
-        raise RuntimeError(
-            "Gemini is not configured. Check GEMINI_API_KEY in Render."
-        )
-
-
-def generation_config(numerical=False):
-    prompt = NUMERICAL_PROMPT if numerical else SYSTEM_PROMPT
-
-    return types.GenerateContentConfig(
-        system_instruction=prompt,
-        max_output_tokens=MAX_OUTPUT_TOKENS
-    )
-
-
-def is_temporary_error(error):
-    message = str(error).upper()
-
-    indicators = [
-        "503",
-        "UNAVAILABLE",
-        "429",
-        "RESOURCE_EXHAUSTED",
-        "500",
-        "502",
-        "504",
-        "TIMEOUT",
-        "INTERNAL"
-    ]
-
-    return any(item in message for item in indicators)
-
+# -------------------- Chat --------------------
 
 def get_models():
     models = [GEMINI_MODEL]
-
     if GEMINI_BACKUP_MODEL and GEMINI_BACKUP_MODEL != GEMINI_MODEL:
         models.append(GEMINI_BACKUP_MODEL)
-
     return models
 
+def make_contents(history, message, image_path=None):
+    contents = []
+    # Keep a compact conversational context.
+    for item in history[-CHAT_HISTORY_LIMIT:]:
+        role = item.get("role")
+        content = item.get("content", "")
+        if role in ("user", "assistant") and isinstance(content, str) and content:
+            contents.append(types.Content(
+                role="user" if role == "user" else "model",
+                parts=[types.Part.from_text(text=content)]
+            ))
 
-def generate_with_fallback(contents, numerical=False):
-    check_client()
-
-    last_error = None
-    models = get_models()
-
-    for index, model_name in enumerate(models):
+    parts = [types.Part.from_text(text=message)]
+    if image_path:
+        with open(image_path, "rb") as f:
+            image_bytes = f.read()
+        mime = "image/png"
         try:
-            response = client.models.generate_content(
-                model=model_name,
-                contents=contents,
-                config=generation_config(numerical)
-            )
+            mime = Image.open(image_path).get_format_mimetype() or mime
+        except Exception:
+            pass
+        parts.append(types.Part.from_bytes(data=image_bytes, mime_type=mime))
 
-            if response and response.text:
-                return response.text
+    contents.append(types.Content(role="user", parts=parts))
+    return contents
 
-            raise RuntimeError("Empty Gemini response.")
-
-        except Exception as error:
-            last_error = error
-
-            logger.warning(
-                "Gemini model %s failed: %s",
-                model_name,
-                str(error)[:250]
-            )
-
-            if not is_temporary_error(error):
-                break
-
-            if index < len(models) - 1:
-                time.sleep(0.2)
-
-    raise RuntimeError(
-        "Alpha could not get a response from Gemini. "
-        + str(last_error)[:250]
-    )
-
-
-def stream_with_fallback(contents, numerical=False):
-    check_client()
+def generate_chat_response(history, message, image_path=None):
+    if not client:
+        raise RuntimeError("Gemini is not configured. Add GEMINI_API_KEY in Render Environment.")
+    numerical = bool(re.search(
+        r"\b(calculate|compute|solve|equation|derivative|integral|mean|median|"
+        r"velocity|acceleration|force|energy|pressure|molarity|percentage)\b",
+        message.lower()
+    ))
+    prompt = NUMERICAL_PROMPT if numerical else SYSTEM_PROMPT
+    contents = make_contents(history, message, image_path)
 
     last_error = None
-    models = get_models()
-
-    for index, model_name in enumerate(models):
-        received_text = False
-
+    for model_name in get_models():
         try:
             stream = client.models.generate_content_stream(
                 model=model_name,
                 contents=contents,
-                config=generation_config(numerical)
+                config=types.GenerateContentConfig(
+                    system_instruction=prompt,
+                    max_output_tokens=MAX_OUTPUT_TOKENS,
+                    temperature=0.7,
+                ),
             )
-
+            chunks = []
             for chunk in stream:
-                chunk_text = getattr(chunk, "text", None)
+                text = getattr(chunk, "text", None)
+                if text:
+                    chunks.append(text)
+                    yield "".join(chunks)
+            if chunks:
+                return
+            raise RuntimeError("The AI returned an empty response.")
+        except Exception as exc:
+            last_error = exc
+            logger.exception("Chat model %s failed", model_name)
+            # Try backup only if no partial answer was streamed.
+            if model_name == get_models()[-1]:
+                break
+            if "chunks" in locals() and chunks:
+                raise RuntimeError("The response stream stopped unexpectedly.")
+    raise RuntimeError(f"Alpha could not get a response: {str(last_error)[:300]}")
 
-                if chunk_text:
-                    received_text = True
-                    yield chunk_text
+def chat_submit(message, image_path, history):
+    history = history or []
+    message = (message or "").strip()
+    if not message and not image_path:
+        yield history, history, "", None
+        return
 
-            if not received_text:
-                raise RuntimeError("Empty streaming response.")
+    display_message = message or "Please describe this image."
+    if image_path:
+        display_message += "\n\n📎 Image attached"
+    history = history + [{"role": "user", "content": display_message}]
+    history = history[-(CHAT_HISTORY_LIMIT * 2):]
+    yield history, history, "", image_path
 
-            return
+    quick = quick_calculation(message) if message else None
+    if quick:
+        answer = quick
+        history.append({"role": "assistant", "content": answer})
+        yield history, history, "", None
+        return
 
-        except Exception as error:
-            last_error = error
+    try:
+        latest_history = history[:-1]
+        final_answer = ""
+        for partial in generate_chat_response(latest_history, display_message, image_path):
+            final_answer = partial
+            temp_history = history + [{"role": "assistant", "content": partial}]
+            yield temp_history, temp_history, "", image_path
+        if not final_answer:
+            final_answer = "⚠️ I couldn't create a response. Please try again."
+        history.append({"role": "assistant", "content": final_answer})
+    except Exception as exc:
+        logger.exception("Chat request failed")
+        history.append({"role": "assistant", "content": f"⚠️ {exc}"})
+    yield history, history, "", None
 
-            logger.warning(
-                "Streaming failed for %s: %s",
-                model_name,
-                str(error)[:250]
+def clear_chat():
+    return [], [], None
+
+
+# -------------------- Image generation (Cloudflare FLUX) --------------------
+
+def generate_image(prompt, steps):
+    prompt = (prompt or "").strip()
+    if not prompt:
+        raise gr.Error("Please enter an image description.")
+    if len(prompt) > 1800:
+        raise gr.Error("Please keep the image prompt under 1,800 characters.")
+    if not (CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID):
+        raise gr.Error("Image generation is not configured. Add CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID in Render.")
+
+    url = (
+        "https://api.cloudflare.com/client/v4/accounts/"
+        f"{CLOUDFLARE_ACCOUNT_ID}/ai/run/{IMAGE_MODEL}"
+    )
+    try:
+        response = requests.post(
+            url,
+            headers={
+                "Authorization": f"Bearer {CLOUDFLARE_API_TOKEN}",
+                "Content-Type": "application/json",
+            },
+            json={"prompt": prompt, "steps": int(steps)},
+            timeout=REQUEST_TIMEOUT,
+        )
+        response.raise_for_status()
+
+        content_type = response.headers.get("content-type", "")
+        if "application/json" in content_type:
+            payload = response.json()
+            result = payload.get("result", payload)
+            encoded = result.get("image") or result.get("data")
+            if not encoded:
+                raise RuntimeError(str(payload.get("errors") or "No image returned by Cloudflare."))
+            if isinstance(encoded, list):
+                image_bytes = bytes(encoded)
+            else:
+                image_bytes = base64.b64decode(encoded)
+        else:
+            image_bytes = response.content
+
+        if not image_bytes:
+            raise RuntimeError("The image service returned an empty file.")
+
+        out_dir = Path(tempfile.gettempdir()) / "alpha_generated"
+        out_dir.mkdir(exist_ok=True)
+        output = out_dir / f"alpha_image_{int(time.time())}.jpg"
+        output.write_bytes(image_bytes)
+        return str(output), str(output)
+    except requests.RequestException as exc:
+        detail = ""
+        if getattr(exc, "response", None) is not None:
+            detail = exc.response.text[:400]
+        raise gr.Error(f"Image generation failed: {detail or exc}") from exc
+    except Exception as exc:
+        raise gr.Error(f"Image generation failed: {exc}") from exc
+
+
+# -------------------- Video generation (Google Veo) --------------------
+
+def generate_video(prompt, seconds):
+    prompt = (prompt or "").strip()
+    if not prompt:
+        raise gr.Error("Please enter a video description.")
+    if len(prompt) > 1500:
+        raise gr.Error("Please keep the video prompt under 1,500 characters.")
+    if not client:
+        raise gr.Error("Video generation needs GEMINI_API_KEY in Render.")
+    try:
+        operation = client.models.generate_videos(
+            model=VIDEO_MODEL,
+            prompt=prompt,
+            config=types.GenerateVideosConfig(
+                number_of_videos=1,
+                duration_seconds=int(seconds),
+                aspect_ratio="16:9",
+            ),
+        )
+
+        # Video generation is asynchronous and can take several minutes.
+        deadline = time.time() + 900
+        while not operation.done:
+            if time.time() > deadline:
+                raise TimeoutError("Video generation took too long. Please try again later.")
+            time.sleep(10)
+            operation = client.operations.get(operation)
+
+        response = operation.response
+        if not response or not response.generated_videos:
+            raise RuntimeError("The video service did not return a video.")
+
+        generated = response.generated_videos[0].video
+        out_dir = Path(tempfile.gettempdir()) / "alpha_generated"
+        out_dir.mkdir(exist_ok=True)
+        output = out_dir / f"alpha_video_{int(time.time())}.mp4"
+
+        client.files.download(file=generated)
+        generated.save(str(output))
+        if not output.exists() or output.stat().st_size == 0:
+            raise RuntimeError("The video file could not be saved.")
+        return str(output), str(output)
+    except Exception as exc:
+        logger.exception("Video generation failed")
+        raise gr.Error(
+            f"Video generation failed: {exc}. Check that your Google project "
+            "has access to the selected Veo model and video generation billing enabled."
+        ) from exc
+
+
+# -------------------- UI --------------------
+
+CUSTOM_CSS = """
+.gradio-container {max-width: 1150px !important; margin: auto !important;}
+#alpha-title {text-align:center; margin-bottom:0;}
+#alpha-subtitle {text-align:center; opacity:.75; margin-top:4px;}
+"""
+
+with gr.Blocks(
+    title="Alpha AI — Think Beyond Limits",
+    theme=gr.themes.Soft(primary_hue="blue", secondary_hue="purple"),
+    css=CUSTOM_CSS,
+) as demo:
+    gr.Markdown("# 🚀 Alpha AI", elem_id="alpha-title")
+    gr.Markdown("### Think Beyond Limits · Chat • Images • Videos", elem_id="alpha-subtitle")
+
+    with gr.Tabs():
+        with gr.Tab("💬 Chat"):
+            chatbot = gr.Chatbot(
+                label="Alpha conversation",
+                type="messages",
+                height=520,
+                avatar_images=(None, None),
+            )
+            history_state = gr.State([])
+            with gr.Row():
+                message_box = gr.Textbox(
+                    placeholder="Ask Alpha anything…",
+                    label="Message",
+                    lines=2,
+                    scale=8,
+                )
+                image_upload = gr.Image(
+                    label="Attach image (optional)",
+                    type="filepath",
+                    sources=["upload"],
+                    height=100,
+                    scale=2,
+                )
+            with gr.Row():
+                send_btn = gr.Button("🚀 Send", variant="primary")
+                clear_btn = gr.Button("🧹 New chat")
+            send_btn.click(
+                chat_submit,
+                inputs=[message_box, image_upload, history_state],
+                outputs=[chatbot, history_state, message_box, image_upload],
+            )
+            message_box.submit(
+                chat_submit,
+                inputs=[message_box, image_upload, history_state],
+                outputs=[chatbot, history_state, message_box, image_upload],
+            )
+            clear_btn.click(
+                clear_chat,
+                outputs=[chatbot, history_state, image_upload],
             )
 
-            if received_text:
-                raise RuntimeError(
-                    "The response stream stopped unexpectedly."
-                )
+        with gr.Tab("🎨 Generate Image"):
+            gr.Markdown("Create an image from a text description using Cloudflare FLUX.")
+            image_prompt = gr.Textbox(
+                label="Image prompt",
+                placeholder="A futuristic city on Mars at sunset, cinematic lighting…",
+                lines=3,
+            )
+            image_steps = gr.Slider(4, 8, value=4, step=1, label="Generation steps")
+            image_btn = gr.Button("✨ Generate image", variant="primary")
+            generated_image = gr.Image(label="Generated image", type="filepath")
+            image_file = gr.File(label="Download image")
+            image_btn.click(
+                generate_image,
+                inputs=[image_prompt, image_steps],
+                outputs=[generated_image, image_file],
+            )
 
-            if not is_temporary_error(error):
-                break
+        with gr.Tab("🎬 Generate Video"):
+            gr.Markdown(
+                "Create a short video from a text prompt using Google Veo. "
+                "Generation may take several minutes and may require a billable API project."
+            )
+            video_prompt = gr.Textbox(
+                label="Video prompt",
+                placeholder="A small robot exploring a colourful futuristic garden, cinematic camera movement…",
+                lines=3,
+            )
+            video_seconds = gr.Radio(
+                choices=[4, 6, 8],
+                value=4,
+                label="Video duration (seconds)",
+            )
+            video_btn = gr.Button("🎥 Generate video", variant="primary")
+            generated_video = gr.Video(label="Generated video")
+            video_file = gr.File(label="Download video")
+            video_btn.click(
+                generate_video,
+                inputs=[video_prompt, video_seconds],
+                outputs=[generated_video, video_file],
+            )
 
-            if index < len(models) - 1:
-                time.sleep(0.2)
+    gr.Markdown(
+        "🔐 Your API keys are read from server environment variables and are not shown in the interface."
+    )
 
-    raise RuntimeError(
-        
+if __name__ == "__main__":
+    demo.queue(default_concurrency_limit=2).launch(
+        server_name="0.0.0.0",
+        server_port=PORT,
+        show_error=True,
+    )
