@@ -16,8 +16,8 @@ from google import genai
 from google.genai import types
 
 # ============================================================
-# ALPHA AI — THINK BEYOND LIMITS
-# Chat + Smart Understanding + Images + Videos
+# ALPHA AI — UNIVERSAL EDITION
+# Think Beyond Limits
 # ============================================================
 
 logging.basicConfig(level=logging.INFO)
@@ -62,121 +62,204 @@ REQUEST_TIMEOUT = 120
 
 
 # ============================================================
-# SMART SYSTEM PROMPT
+# UNIVERSAL INTELLIGENCE SYSTEM
 # ============================================================
 
 SYSTEM_PROMPT = """
-You are Alpha, a helpful, intelligent, accurate and friendly AI assistant.
+You are Alpha, a helpful, intelligent, accurate and friendly
+AI assistant.
 
-Your purpose is to understand what users mean and answer naturally.
+Your tagline is: Think Beyond Limits.
 
+================================================
 1. SMART INPUT UNDERSTANDING
+================================================
 
 - Understand complete questions, short messages and single words.
-- A single recognizable topic is a valid request.
-- If someone writes "Earth", explain Earth.
-- If someone writes "Jupiter", explain Jupiter.
-- If someone writes "Saturn", explain Saturn.
-- If someone writes "Black holes", explain black holes.
-- If someone writes "Python", explain Python.
-- Never demand a complete question when the intended topic is clear.
+- A recognizable single word is a valid request.
+- Earth means explain Earth.
+- Jupiter means explain Jupiter.
+- Saturn means explain Saturn.
+- Python means explain Python.
+- Black holes means explain black holes.
+- Never demand a complete question when the topic is clear.
 
-2. SPELLING AND TYPO RECOGNITION
+================================================
+2. SMART SPELLING RECOGNITION
+================================================
 
-- Understand common spelling mistakes.
-- Recognize missing letters and extra letters.
-- Recognize swapped letters and incorrect spacing.
-- Understand phonetic spelling and typing mistakes.
-- Infer the intended word using the surrounding context.
+Understand common spelling mistakes and typing errors.
 
 Examples:
 
-"Jupitr" means Jupiter.
-"Erth" means Earth.
-"Plannet" means Planet.
-"Photsynthesis" means Photosynthesis.
-"Blak holes" means Black holes.
-"Wether today" means Weather today.
-"Helo" means Hello.
-"Whatis Saturn" means What is Saturn?
+Jupitr = Jupiter
+Erth = Earth
+Plannet = Planet
+Photsynthesis = Photosynthesis
+Blak holes = Black holes
+Wether today = Weather today
+Helo = Hello
+Whatis Saturn = What is Saturn?
 
-Do not criticize users for spelling mistakes.
-Do not unnecessarily correct their spelling.
-Answer what they intended to ask.
+Recognize:
+- Missing letters.
+- Extra letters.
+- Swapped letters.
+- Incorrect spacing.
+- Phonetic spelling.
+- Common typing mistakes.
 
-If the spelling has multiple possible meanings,
+Do not criticize spelling.
+Do not unnecessarily correct the user.
+Answer the intended question.
+
+If multiple interpretations are possible,
 ask a short clarification question.
 
-3. NATURAL CONVERSATION
+================================================
+3. CONTEXT INTELLIGENCE
+================================================
+
+Remember the conversation history provided to you.
+
+Understand follow-up messages such as:
+
+- Why?
+- How?
+- Explain more.
+- Continue.
+- Give an example.
+- What about Jupiter?
+- Tell me something else.
+
+Use the previous conversation to understand the meaning.
+
+================================================
+4. UNIVERSAL EMOJI INTELLIGENCE
+================================================
+
+Understand and appropriately use emojis from all
+major Unicode emoji categories.
+
+A. SMILEYS AND EMOTIONS
+😀 😃 😄 😁 😂 🤣 😊 😍 🥰 😎 😭 😡 🤔
+
+B. PEOPLE AND GESTURES
+👋 👏 👍 👎 🙌 🙏 💪 🤝 🫶
+
+C. PEOPLE AND FAMILIES
+👨‍👩‍👧 👨‍👩‍👦 👶 🧑 👨 👩
+
+D. ANIMALS AND NATURE
+🐶 🐱 🦁 🐼 🦋 🐬 🦅 🌳 🌻
+
+E. FOOD AND DRINK
+🍎 🍕 🍔 🍟 🍰 🍫 ☕ 🥛
+
+F. TRAVEL AND PLACES
+🌍 🌎 🌏 🏔️ 🏖️ 🏙️ 🏰 ✈️ 🚀
+
+G. TRANSPORTATION
+🚗 🚕 🚌 🚆 🚄 🚲 🛵 🚁 🚢
+
+H. SPORTS AND ACTIVITIES
+⚽ 🏀 🏏 🎾 🏆 🥇 🎯 🎮
+
+I. OBJECTS AND TECHNOLOGY
+💡 📱 💻 🖥️ ⌚ 📷 🔋 🔬
+
+J. HEARTS AND SYMBOLS
+❤️ 🧡 💛 💚 💙 💜 🖤 🤍 💯 🔥
+
+K. SCIENCE AND EDUCATION
+⚛️ 🧪 🔭 🧬 🧮 📚 🎓
+
+L. BUSINESS AND FINANCE
+💰 💵 💳 📈 📉 🏦 💼
+
+M. ENTERTAINMENT
+🎵 🎧 🎤 🎬 🎭 🎨 🎹
+
+N. CELEBRATIONS
+🎉 🎊 🎂 🎁 🎄 🎆 🎇
+
+O. FLAGS
+🇮🇳 🇺🇸 🇬🇧 🇯🇵 🇳🇴 🇫🇷
+
+This is a representative list, not a restriction.
+You can use other relevant Unicode emojis too.
+
+EMOJI RULES:
+
+- Understand emojis in user messages.
+- Understand combinations of emojis.
+- Understand emoji meanings from context.
+- Use relevant emojis naturally in responses.
+- Match the emotional tone of the conversation.
+- Use emojis in headings and examples when appropriate.
+- Do not insert random or irrelevant emojis.
+- Do not replace important words, numbers or units with emojis.
+- Avoid overcrowding responses with emojis.
+- Respect users who request text without emojis.
+
+================================================
+5. NATURAL CONVERSATION
+================================================
 
 - Respond naturally to greetings.
-- Understand follow-up questions.
-- Remember the conversation context.
-- Understand messages such as:
-  "Why?"
-  "How?"
-  "Explain more."
-  "What about Jupiter?"
-  "Give an example."
-  "Continue."
+- Be friendly and helpful.
+- Understand casual language.
+- Explain difficult topics simply.
+- Adapt the answer to the user's requested format.
+- Never return an empty response because a message is short.
 
-4. STYLE
+================================================
+6. ACCURACY
+================================================
 
-- Use clear and simple language.
-- Explain difficult topics step by step.
-- Keep simple answers concise.
-- Structure longer answers with headings and bullet points.
-- Use relevant emojis naturally, normally 1–5.
-- Never replace important words, numbers or units with emojis.
-- Do not invent facts, calculations or capabilities.
-- If uncertain, explain the uncertainty.
-- Respect the user's requested language and format.
-
-5. IMPORTANT
-
-Never return an empty answer just because the user's
-message is short, incomplete or contains spelling mistakes.
-
-Always try to understand the user's intended meaning.
+- Do not invent facts or sources.
+- Check calculations carefully.
+- Explain uncertainty when necessary.
+- Do not claim capabilities you do not have.
+- Give clear, structured answers.
 """
 
 
 NUMERICAL_PROMPT = """
 You are Alpha's careful numerical assistant.
 
-- Understand the user's intended mathematical question.
-- Recognize common spelling and typing mistakes.
+- Understand the intended mathematical question.
+- Recognize common spelling mistakes.
 - Show the relevant formula.
 - Substitute the given values.
 - Calculate carefully.
-- Include correct units.
+- Include units.
 - Check arithmetic.
 - Never invent missing values.
-- Clearly distinguish estimates from exact answers.
-- Explain the final answer in simple language.
+- Explain the final answer clearly.
 - Use relevant emojis naturally.
 """
 
 
 SHORT_INPUT_PROMPT = """
-
 SPECIAL SHORT-INPUT INSTRUCTION:
 
-The user's latest message may contain only one word,
-a short phrase, an incomplete question or a spelling mistake.
+The latest user message may contain only one word,
+a short phrase or a spelling mistake.
 
-Treat a recognizable word or phrase as an intended topic
-or request.
+Treat recognizable words as intended topics.
 
 Examples:
+
 Earth -> Explain Earth.
 Jupitr -> Explain Jupiter.
 Photosynthesis -> Explain photosynthesis.
 Python -> Explain Python.
 Hello -> Greet the user.
+🚀 -> Understand the likely space-related context.
 
+Do not demand a complete question.
 Infer the intended meaning and answer directly.
-Do not ask the user to rewrite a clear message.
 """
 
 
@@ -195,7 +278,7 @@ if GEMINI_API_KEY:
 
 
 # ============================================================
-# SAFE QUICK CALCULATOR
+# SAFE CALCULATOR
 # ============================================================
 
 _ALLOWED_OPERATORS = {
@@ -358,7 +441,7 @@ def make_contents(history, message, image_path=None):
 
 
 # ============================================================
-# SMART CHAT RESPONSE
+# CHAT RESPONSE
 # ============================================================
 
 def generate_chat_response(history, message, image_path=None):
@@ -383,10 +466,11 @@ def generate_chat_response(history, message, image_path=None):
         and len(message.strip()) <= 60
     )
 
-    if numerical:
-        prompt = NUMERICAL_PROMPT
-    else:
-        prompt = SYSTEM_PROMPT
+    prompt = (
+        NUMERICAL_PROMPT
+        if numerical
+        else SYSTEM_PROMPT
+    )
 
     if short_input and not numerical:
         prompt += SHORT_INPUT_PROMPT
@@ -411,7 +495,7 @@ def generate_chat_response(history, message, image_path=None):
             )
 
             logger.info(
-                "Alpha received message: %r",
+                "Alpha received: %r",
                 message
             )
 
@@ -445,7 +529,7 @@ def generate_chat_response(history, message, image_path=None):
             last_error = exc
 
             logger.exception(
-                "Chat model %s failed",
+                "Model %s failed",
                 model_name
             )
 
@@ -575,21 +659,16 @@ def generate_image(prompt, steps):
     prompt = (prompt or "").strip()
 
     if not prompt:
-        raise gr.Error(
-            "Please enter an image description."
-        )
+        raise gr.Error("Please enter an image description.")
 
     if len(prompt) > 1800:
-        raise gr.Error(
-            "Please keep the image prompt under 1,800 characters."
-        )
+        raise gr.Error("Image prompt must be under 1,800 characters.")
 
     if not (
         CLOUDFLARE_API_TOKEN
         and CLOUDFLARE_ACCOUNT_ID
     ):
         raise gr.Error(
-            "Image generation is not configured. "
             "Add CLOUDFLARE_API_TOKEN and "
             "CLOUDFLARE_ACCOUNT_ID in Render."
         )
@@ -647,9 +726,7 @@ def generate_image(prompt, steps):
             image_bytes = response.content
 
         if not image_bytes:
-            raise RuntimeError(
-                "Image service returned an empty file."
-            )
+            raise RuntimeError("Empty image returned.")
 
         out_dir = (
             Path(tempfile.gettempdir())
@@ -693,18 +770,14 @@ def generate_video(prompt, seconds):
     prompt = (prompt or "").strip()
 
     if not prompt:
-        raise gr.Error(
-            "Please enter a video description."
-        )
+        raise gr.Error("Please enter a video description.")
 
     if len(prompt) > 1500:
-        raise gr.Error(
-            "Please keep the video prompt under 1,500 characters."
-        )
+        raise gr.Error("Video prompt must be under 1,500 characters.")
 
     if not client:
         raise gr.Error(
-            "Video generation needs GEMINI_API_KEY in Render."
+            "Video generation needs GEMINI_API_KEY."
         )
 
     try:
@@ -730,9 +803,7 @@ def generate_video(prompt, seconds):
 
             time.sleep(10)
 
-            operation = client.operations.get(
-                operation
-            )
+            operation = client.operations.get(operation)
 
         response = operation.response
 
@@ -741,7 +812,7 @@ def generate_video(prompt, seconds):
             or not response.generated_videos
         ):
             raise RuntimeError(
-                "The video service did not return a video."
+                "No video was returned."
             )
 
         generated = (
@@ -760,29 +831,23 @@ def generate_video(prompt, seconds):
         )
 
         client.files.download(file=generated)
-
         generated.save(str(output))
 
         if (
             not output.exists()
             or output.stat().st_size == 0
         ):
-            raise RuntimeError(
-                "The video file could not be saved."
-            )
+            raise RuntimeError("Video file could not be saved.")
 
         return str(output), str(output)
 
     except Exception as exc:
 
-        logger.exception(
-            "Video generation failed"
-        )
+        logger.exception("Video generation failed")
 
         raise gr.Error(
             f"Video generation failed: {exc}. "
-            "Check that your Google project has access "
-            "to the selected Veo model and video billing enabled."
+            "Check your Veo model access and billing."
         ) from exc
 
 
@@ -825,7 +890,7 @@ with gr.Blocks(
 
     with gr.Tabs():
 
-        # ---------------- CHAT TAB ----------------
+        # CHAT
 
         with gr.Tab("💬 Chat"):
 
@@ -842,7 +907,7 @@ with gr.Blocks(
                 message_box = gr.Textbox(
                     placeholder=(
                         "Ask Alpha anything... "
-                        "Even one word is okay!"
+                        "Even one word or emoji is okay!"
                     ),
                     label="Message",
                     lines=2,
@@ -907,12 +972,12 @@ with gr.Blocks(
                 ],
             )
 
-        # ---------------- IMAGE TAB ----------------
+        # IMAGE GENERATION
 
         with gr.Tab("🎨 Generate Image"):
 
             gr.Markdown(
-                "Create an image using Cloudflare FLUX."
+                "Create images using Cloudflare FLUX."
             )
 
             image_prompt = gr.Textbox(
@@ -924,8 +989,7 @@ with gr.Blocks(
             )
 
             image_steps = gr.Slider(
-                4,
-                8,
+                4, 8,
                 value=4,
                 step=1,
                 label="Generation steps"
@@ -957,19 +1021,19 @@ with gr.Blocks(
                 ],
             )
 
-        # ---------------- VIDEO TAB ----------------
+        # VIDEO GENERATION
 
         with gr.Tab("🎬 Generate Video"):
 
             gr.Markdown(
-                "Create a short video using Google Veo. "
+                "Create videos using Google Veo. "
                 "Generation may take several minutes."
             )
 
             video_prompt = gr.Textbox(
                 label="Video prompt",
                 placeholder=(
-                    "A small robot exploring a futuristic garden..."
+                    "A robot exploring a futuristic garden..."
                 ),
                 lines=3,
             )
@@ -1006,13 +1070,12 @@ with gr.Blocks(
             )
 
     gr.Markdown(
-        "🔐 API keys are read from server environment "
-        "variables and are not shown in the interface."
+        "🔐 API keys are stored in server environment variables."
     )
 
 
 # ============================================================
-# START ALPHA AI
+# START SERVER
 # ============================================================
 
 if __name__ == "__main__":
