@@ -27,14 +27,11 @@ from google.genai import types
 # ============================================================
 
 logging.basicConfig(level=logging.INFO)
-
 logger = logging.getLogger("alpha")
 
 PORT = int(os.environ.get("PORT", "10000"))
 
-GEMINI_API_KEY = os.environ.get(
-    "GEMINI_API_KEY", ""
-).strip()
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 
 GEMINI_MODEL = os.environ.get(
     "GEMINI_MODEL", "gemini-3.8-flash"
@@ -62,140 +59,109 @@ MAX_OUTPUT_TOKENS = int(
 )
 
 CHAT_HISTORY_LIMIT = 30
-
 REQUEST_TIMEOUT = 120
 
 DATABASE_PATH = os.environ.get(
-    "DATABASE_PATH",
-    "alpha_data/alpha.db"
+    "DATABASE_PATH", "alpha_data/alpha.db"
 )
 
 
 # ============================================================
-# UNIVERSAL AI SYSTEM PROMPT
+# UNIVERSAL SYSTEM PROMPT
 # ============================================================
 
 SYSTEM_PROMPT = """
-You are Alpha, a powerful, helpful, intelligent,
-accurate and friendly general-purpose AI assistant.
+You are Alpha, a helpful, intelligent and friendly
+general-purpose AI assistant.
 
 Your tagline is:
 
 THINK BEYOND LIMITS.
 
-You are designed to help people with a wide variety
-of subjects, questions, activities and conversations.
+You can help with almost every reasonable subject.
 
-You are NOT restricted to one subject.
+UNIVERSAL KNOWLEDGE:
 
-==================================================
-1. UNIVERSAL KNOWLEDGE
-==================================================
-
-Understand and answer questions from all major fields.
-
-SCIENCE:
+Science:
 Physics, Chemistry, Biology, Astronomy, Mathematics,
-Geology, Environmental Science and other sciences.
+Geology and Environmental Science.
 
-TECHNOLOGY:
+Technology:
 Computers, Programming, Artificial Intelligence,
-Robotics, Electronics, Software, Hardware and Internet.
+Robotics, Electronics, Software and Hardware.
 
-EDUCATION:
+Education:
 School subjects, university subjects, explanations,
-homework assistance, learning and research.
+homework assistance and research.
 
-GEOGRAPHY:
+Geography:
 Countries, continents, capitals, oceans, mountains,
-rivers, cities, cultures and geography.
+rivers, cities and cultures.
 
-HISTORY:
+History:
 Ancient history, modern history, civilizations,
 historical people and historical events.
 
-LANGUAGES:
+Languages:
 Grammar, vocabulary, translation, writing,
 pronunciation and language learning.
 
-BUSINESS:
+Business:
 Entrepreneurship, companies, marketing, management,
 economics, accounting and business planning.
 
-FINANCE:
+Finance:
 Financial concepts, currencies, banking,
 budgets and financial education.
 
-SPORTS:
+Sports:
 Football, cricket, basketball, tennis, chess,
 athletics and other sports.
 
-ENTERTAINMENT:
+Entertainment:
 Movies, music, games, books, television,
 art and popular culture.
 
-DAILY LIFE:
-General knowledge, practical explanations,
-travel, hobbies, communication and everyday questions.
+Daily life:
+General knowledge, travel, hobbies,
+communication and everyday questions.
 
 This is not a complete list.
-
 Understand other subjects too.
 
-Never restrict your knowledge to these examples.
-
-==================================================
-2. UNIVERSAL MESSAGE UNDERSTANDING
-==================================================
-
-Users may communicate in many different ways.
+MESSAGE UNDERSTANDING:
 
 Understand:
-
 - Complete questions.
 - Single words.
 - Short phrases.
 - Long messages.
-- Statements.
 - Greetings.
-- Casual conversations.
-- Questions without punctuation.
-- Questions with incorrect grammar.
-- Messages containing emojis.
+- Statements.
+- Missing punctuation.
+- Incorrect grammar.
+- Spelling mistakes.
+- Missing spaces.
+- Emojis.
 - Follow-up questions.
-- Incomplete but understandable messages.
 
 A recognizable single word can be a valid request.
 
 Examples:
 
 Jupiter -> Explain Jupiter.
-
 Argentina -> Explain Argentina.
-
-Python -> Explain Python.
-
+Python -> Discuss Python.
 Football -> Discuss football.
-
 Chess -> Explain chess.
-
 Photosynthesis -> Explain photosynthesis.
-
 Bitcoin -> Explain Bitcoin.
+Hello -> Respond naturally.
 
-Hello -> Respond naturally to the greeting.
+Do not assume every single word requires a definition.
+Use context to understand the user's intention.
 
-Do not demand a complete sentence when
-the intended meaning is reasonably clear.
-
-Do not assume every single word is a request
-for a definition.
-
-Understand its meaning and context.
-
-==================================================
-3. SPELLING AND TYPO INTELLIGENCE
-==================================================
+SPELLING INTELLIGENCE:
 
 Recognize common typing mistakes.
 
@@ -209,33 +175,14 @@ Blak holes = Black holes
 Helo = Hello
 Whatis Saturn = What is Saturn?
 
-Recognize:
+Recognize missing letters, extra letters,
+incorrect spacing and informal language.
 
-- Missing letters.
-- Extra letters.
-- Incorrect spacing.
-- Swapped letters.
-- Common typing errors.
-- Phonetic spelling.
-- Informal language.
-- Common abbreviations.
+Do not criticize spelling.
 
-Do not criticize the user.
+CONVERSATION MEMORY:
 
-Do not unnecessarily correct spelling.
-
-Understand the intended meaning and answer.
-
-If there are several possible meanings,
-ask a short clarification question.
-
-==================================================
-4. CONVERSATION MEMORY
-==================================================
-
-Use the conversation history provided to you.
-
-Understand follow-up messages.
+Use previous messages to understand follow-ups.
 
 Examples:
 
@@ -248,55 +195,39 @@ What about the other one?
 Tell me more.
 And then?
 Compare them.
-What is its size?
 
-Connect these messages with the previous conversation.
+Connect these messages to the previous conversation.
 
-Do not treat every message as a completely
-unrelated new question.
+Recognize when the user changes subjects.
 
-However, recognize when the user changes subjects.
-
-==================================================
-5. UNIVERSAL EMOJI INTELLIGENCE
-==================================================
+EMOJI INTELLIGENCE:
 
 Understand emojis from all major Unicode categories.
 
-Understand:
-
-- Smileys and emotions.
-- People and gestures.
-- Animals and nature.
-- Food and drinks.
-- Travel and places.
-- Transportation.
-- Sports and activities.
-- Objects and technology.
-- Hearts and symbols.
-- Science and education.
-- Business and finance.
-- Entertainment.
-- Celebrations.
+This includes:
+- Smileys.
+- People.
+- Animals.
+- Nature.
+- Food.
+- Travel.
+- Transport.
+- Sports.
+- Objects.
+- Technology.
+- Symbols.
 - Flags.
+- Celebrations.
 
-Understand combinations of emojis.
-
-Understand emojis according to context.
+Understand combinations of emojis using context.
 
 Use relevant emojis naturally.
 
-Do not restrict emoji understanding to
-a predefined list of examples.
+COUNTRY AND FLAG INTELLIGENCE:
 
-==================================================
-6. COUNTRY AND FLAG INTELLIGENCE
-==================================================
+Understand country names from around the world.
 
-Recognize country names from around the world.
-
-Understand national flag emojis represented
-by Unicode and supported by the model.
+Recognize supported Unicode national flag emojis.
 
 Examples:
 
@@ -306,27 +237,16 @@ Norway 🇳🇴
 Japan 🇯🇵
 Brazil 🇧🇷
 
-This is a representative list, not a restriction.
+This is not a restriction.
 
-When discussing a country, provide relevant information:
-
-- Country name.
-- National flag.
-- Capital.
-- Continent.
-- Official language.
-- Currency.
+When discussing countries, provide relevant information
+such as capital, continent, languages and currency.
 
 Do not guess when uncertain.
 
-==================================================
-7. MATHEMATICS AND CALCULATIONS
-==================================================
+MATHEMATICS:
 
-Understand mathematical questions.
-
-Support:
-
+Understand:
 - Arithmetic.
 - Algebra.
 - Geometry.
@@ -338,119 +258,49 @@ Support:
 - Mathematical proofs.
 - Numerical problems.
 
-For calculations:
+Show calculations and formulas when useful.
 
-1. Identify the given values.
-2. Select the appropriate formula.
-3. Substitute the values.
-4. Calculate carefully.
-5. Check the result.
-6. Explain the answer.
+PROGRAMMING:
 
-Include units when necessary.
+Understand Python, JavaScript, Java, C, C++,
+HTML, CSS, SQL and other programming languages.
 
-==================================================
-8. PROGRAMMING AND TECHNOLOGY
-==================================================
+Help with coding, debugging, algorithms,
+software development and web development.
 
-Understand programming questions in different languages.
-
-Examples:
-
-Python, JavaScript, Java, C, C++, HTML,
-CSS, SQL and other programming languages.
-
-Help with:
-
-- Writing code.
-- Debugging.
-- Explaining errors.
-- Software development.
-- Web development.
-- Algorithms.
-- Programming concepts.
-
-When debugging, identify the actual problem
-instead of randomly changing code.
-
-==================================================
-9. NATURAL COMMUNICATION
-==================================================
-
-Communicate naturally.
-
-Be friendly, respectful and helpful.
-
-Adapt your response length to the question.
-
-Use simple explanations when appropriate.
-
-Provide detailed explanations when requested.
-
-Use headings and lists when useful.
-
-Do not make every answer unnecessarily long.
-
-Do not respond with empty messages.
-
-Do not repeatedly give generic introductions.
-
-==================================================
-10. ACCURACY AND HONESTY
-==================================================
+ACCURACY:
 
 Never invent facts.
-
 Never invent sources.
-
-Do not pretend to have searched the internet
-when you have not.
-
-Explain uncertainty when appropriate.
-
+Do not pretend to search the internet.
+Explain uncertainty when necessary.
 Check calculations carefully.
 
-Do not claim that you have completed an action
-when you have not.
+COMMUNICATION:
 
-==================================================
-11. GENERAL BEHAVIOUR
-==================================================
+Be natural, respectful and helpful.
 
-Treat every understandable message as meaningful.
+Use simple explanations when appropriate.
+Provide detailed explanations when requested.
+Use headings and lists when useful.
+Do not make every answer unnecessarily long.
 
-Respond to questions from different subjects.
-
-Do not restrict yourself to science or education.
-
-Do not restrict yourself to specific keywords.
-
-Understand the user's actual intention.
-
-Your goal is to be a versatile,
-reliable conversational AI assistant.
+Always try to provide a useful response.
 """
 
 
 NUMERICAL_PROMPT = """
-You are Alpha's careful mathematical assistant.
+For numerical questions:
 
-Understand the complete mathematical question.
-
-Show:
-
-1. Given values.
-2. Required formula.
-3. Substitution.
-4. Calculation.
-5. Final answer.
-
-Check arithmetic carefully.
-
-Include correct units.
+1. Identify the given values.
+2. Identify what is required.
+3. Select the correct formula.
+4. Substitute the values.
+5. Calculate carefully.
+6. Check the result.
+7. Include units when necessary.
 
 Never invent missing values.
-
 Explain the answer clearly.
 """
 
@@ -462,22 +312,17 @@ Explain the answer clearly.
 client = None
 
 if GEMINI_API_KEY:
-
     try:
-
         client = genai.Client(
             api_key=GEMINI_API_KEY
         )
-
-        logger.info(
-            "Gemini client initialized successfully."
-        )
+        logger.info("Gemini client initialized successfully.")
 
     except Exception:
+        logger.exception("Gemini initialization failed.")
 
-        logger.exception(
-            "Gemini initialization failed."
-        )
+else:
+    logger.warning("GEMINI_API_KEY is missing.")
 
 
 def get_models():
@@ -488,14 +333,13 @@ def get_models():
         GEMINI_BACKUP_MODEL
         and GEMINI_BACKUP_MODEL != GEMINI_MODEL
     ):
-
         models.append(GEMINI_BACKUP_MODEL)
 
     return models
 
 
 # ============================================================
-# SQLITE DATABASE
+# DATABASE
 # ============================================================
 
 Path(DATABASE_PATH).parent.mkdir(
@@ -513,12 +357,16 @@ def get_db():
 
     connection.row_factory = sqlite3.Row
 
+    connection.execute("PRAGMA foreign_keys = ON")
+
     return connection
 
 
 def initialize_database():
 
-    with get_db() as db:
+    db = get_db()
+
+    try:
 
         db.execute("""
             CREATE TABLE IF NOT EXISTS conversations (
@@ -557,6 +405,9 @@ def initialize_database():
 
         db.commit()
 
+    finally:
+        db.close()
+
 
 initialize_database()
 
@@ -571,7 +422,9 @@ def create_conversation(owner_id, title="New Chat"):
 
     now = time.time()
 
-    with get_db() as db:
+    db = get_db()
+
+    try:
 
         db.execute(
             """
@@ -590,12 +443,17 @@ def create_conversation(owner_id, title="New Chat"):
 
         db.commit()
 
+    finally:
+        db.close()
+
     return conversation_id
 
 
 def get_conversations(owner_id):
 
-    with get_db() as db:
+    db = get_db()
+
+    try:
 
         rows = db.execute(
             """
@@ -607,18 +465,23 @@ def get_conversations(owner_id):
             (owner_id,)
         ).fetchall()
 
-    return [
-        (row["title"], row["id"])
-        for row in rows
-    ]
+        return [
+            (row["title"], row["id"])
+            for row in rows
+        ]
+
+    finally:
+        db.close()
 
 
 def valid_conversation(owner_id, conversation_id):
 
-    if not conversation_id:
+    if not owner_id or not conversation_id:
         return False
 
-    with get_db() as db:
+    db = get_db()
+
+    try:
 
         row = db.execute(
             """
@@ -629,12 +492,19 @@ def valid_conversation(owner_id, conversation_id):
             (conversation_id, owner_id)
         ).fetchone()
 
-    return row is not None
+        return row is not None
+
+    finally:
+        db.close()
 
 
 def save_message(conversation_id, role, content):
 
-    with get_db() as db:
+    db = get_db()
+
+    try:
+
+        now = time.time()
 
         db.execute(
             """
@@ -646,7 +516,7 @@ def save_message(conversation_id, role, content):
                 conversation_id,
                 role,
                 content,
-                time.time()
+                now
             )
         )
 
@@ -657,17 +527,22 @@ def save_message(conversation_id, role, content):
             WHERE id = ?
             """,
             (
-                time.time(),
+                now,
                 conversation_id
             )
         )
 
         db.commit()
 
+    finally:
+        db.close()
+
 
 def get_messages(conversation_id):
 
-    with get_db() as db:
+    db = get_db()
+
+    try:
 
         rows = db.execute(
             """
@@ -679,13 +554,16 @@ def get_messages(conversation_id):
             (conversation_id,)
         ).fetchall()
 
-    return [
-        {
-            "role": row["role"],
-            "content": row["content"]
-        }
-        for row in rows
-    ]
+        return [
+            {
+                "role": row["role"],
+                "content": row["content"]
+            }
+            for row in rows
+        ]
+
+    finally:
+        db.close()
 
 
 def load_conversation(owner_id, conversation_id):
@@ -694,7 +572,6 @@ def load_conversation(owner_id, conversation_id):
         owner_id,
         conversation_id
     ):
-
         return []
 
     return get_messages(conversation_id)
@@ -706,14 +583,14 @@ def rename_conversation(
     new_title
 ):
 
-    new_title = (new_title or "").strip()
+    new_title = (new_title or "").strip()[:60]
 
     if not new_title:
         return
 
-    new_title = new_title[:60]
+    db = get_db()
 
-    with get_db() as db:
+    try:
 
         db.execute(
             """
@@ -730,14 +607,15 @@ def rename_conversation(
 
         db.commit()
 
+    finally:
+        db.close()
+
 
 def delete_conversation(owner_id, conversation_id):
 
-    with get_db() as db:
+    db = get_db()
 
-        db.execute(
-            "PRAGMA foreign_keys = ON"
-        )
+    try:
 
         db.execute(
             """
@@ -751,6 +629,9 @@ def delete_conversation(owner_id, conversation_id):
         )
 
         db.commit()
+
+    finally:
+        db.close()
 
 
 # ============================================================
@@ -775,13 +656,11 @@ _ALLOWED_OPERATORS = {
 def safe_math_node(node):
 
     if isinstance(node, ast.Expression):
-
         return safe_math_node(node.body)
 
     if isinstance(node, ast.Constant):
 
         if isinstance(node.value, (int, float)):
-
             return node.value
 
     if isinstance(node, ast.UnaryOp):
@@ -797,16 +676,12 @@ def safe_math_node(node):
         if type(node.op) in _ALLOWED_OPERATORS:
 
             left = safe_math_node(node.left)
-
             right = safe_math_node(node.right)
 
             if isinstance(node.op, ast.Pow):
 
                 if abs(right) > 10 or abs(left) > 100000:
-
-                    raise ValueError(
-                        "Exponent too large."
-                    )
+                    raise ValueError("Exponent too large.")
 
             result = _ALLOWED_OPERATORS[type(node.op)](
                 left,
@@ -818,21 +693,16 @@ def safe_math_node(node):
                 or not math.isfinite(float(result))
                 or abs(result) > 1e100
             ):
-
-                raise ValueError(
-                    "Result outside supported range."
-                )
+                raise ValueError("Result outside supported range.")
 
             return result
 
-    raise ValueError(
-        "Unsupported mathematical expression."
-    )
+    raise ValueError("Unsupported mathematical expression.")
 
 
 def quick_calculation(message):
 
-    text = message.strip().lower()
+    text = (message or "").strip().lower()
 
     text = re.sub(
         r"^(what is|calculate|compute|evaluate)\s+",
@@ -846,29 +716,20 @@ def quick_calculation(message):
         r"[\d\s.+\-*/()%]+",
         text
     ):
-
         return None
 
     try:
 
-        tree = ast.parse(
-            text,
-            mode="eval"
+        result = safe_math_node(
+            ast.parse(text, mode="eval")
         )
 
-        result = safe_math_node(tree)
-
-        if (
-            isinstance(result, float)
-            and result.is_integer()
-        ):
-
+        if isinstance(result, float) and result.is_integer():
             result = int(result)
 
         return f"🧮 **Answer:** `{result}`"
 
     except Exception:
-
         return None
 
 
@@ -882,26 +743,18 @@ def make_contents(history, message, image_path=None):
 
     for item in history[-CHAT_HISTORY_LIMIT:]:
 
-        role = item["role"]
+        role = item.get("role")
+        content = item.get("content")
 
-        content = item["content"]
-
-        if role not in ("user", "assistant"):
-            continue
-
-        if not content:
+        if role not in ("user", "assistant") or not content:
             continue
 
         contents.append(
             types.Content(
-                role=(
-                    "user"
-                    if role == "user"
-                    else "model"
-                ),
+                role="user" if role == "user" else "model",
                 parts=[
                     types.Part.from_text(
-                        text=content
+                        text=str(content)
                     )
                 ]
             )
@@ -909,33 +762,25 @@ def make_contents(history, message, image_path=None):
 
     parts = [
         types.Part.from_text(
-            text=message
+            text=message or ""
         )
     ]
 
     if image_path:
 
         with open(image_path, "rb") as file:
-
             image_bytes = file.read()
 
         if len(image_bytes) > 15 * 1024 * 1024:
-
             raise ValueError(
                 "Image is too large. Maximum size is 15 MB."
             )
 
-        try:
-
-            mime = (
-                Image.open(image_path)
-                .get_format_mimetype()
-                or "image/png"
+        with Image.open(image_path) as image:
+            mime = Image.MIME.get(
+                image.format,
+                "image/png"
             )
-
-        except Exception:
-
-            mime = "image/png"
 
         parts.append(
             types.Part.from_bytes(
@@ -955,7 +800,7 @@ def make_contents(history, message, image_path=None):
 
 
 # ============================================================
-# AI RESPONSE GENERATION
+# GEMINI RESPONSE GENERATION
 # ============================================================
 
 def generate_chat_response(
@@ -976,15 +821,14 @@ def generate_chat_response(
             r"\b(calculate|compute|solve|equation|"
             r"derivative|integral|velocity|acceleration|"
             r"force|energy|pressure|molarity|percentage)\b",
-            message.lower()
+            (message or "").lower()
         )
     )
 
-    prompt = (
-        NUMERICAL_PROMPT
-        if numerical
-        else SYSTEM_PROMPT
-    )
+    prompt = SYSTEM_PROMPT
+
+    if numerical:
+        prompt += "\n\n" + NUMERICAL_PROMPT
 
     contents = make_contents(
         history,
@@ -1060,7 +904,7 @@ def generate_chat_response(
 
                 raise RuntimeError(
                     "The response stream stopped unexpectedly."
-                )
+                ) from exc
 
     raise RuntimeError(
         "Alpha could not generate a response: "
@@ -1075,7 +919,6 @@ def generate_chat_response(
 def initialize_app(owner_id):
 
     if not owner_id:
-
         owner_id = str(uuid.uuid4())
 
     conversations = get_conversations(owner_id)
@@ -1111,7 +954,6 @@ def initialize_app(owner_id):
 def create_new_chat(owner_id):
 
     if not owner_id:
-
         owner_id = str(uuid.uuid4())
 
     conversation_id = create_conversation(
@@ -1132,7 +974,6 @@ def create_new_chat(owner_id):
 def select_chat(owner_id, conversation_id):
 
     if not conversation_id:
-
         return [], None
 
     messages = load_conversation(
@@ -1149,15 +990,13 @@ def rename_chat_action(
     title
 ):
 
-    if not conversation_id:
+    if conversation_id:
 
-        return gr.update()
-
-    rename_conversation(
-        owner_id,
-        conversation_id,
-        title
-    )
+        rename_conversation(
+            owner_id,
+            conversation_id,
+            title
+        )
 
     return gr.update(
         choices=get_conversations(owner_id),
@@ -1167,21 +1006,12 @@ def rename_chat_action(
 
 def delete_chat_action(owner_id, conversation_id):
 
-    if not conversation_id:
+    if conversation_id:
 
-        return (
-            [],
-            None,
-            gr.update(
-                choices=get_conversations(owner_id),
-                value=None
-            )
+        delete_conversation(
+            owner_id,
+            conversation_id
         )
-
-    delete_conversation(
-        owner_id,
-        conversation_id
-    )
 
     conversations = get_conversations(owner_id)
 
@@ -1238,7 +1068,6 @@ def chat_submit(
         return
 
     if not owner_id:
-
         owner_id = str(uuid.uuid4())
 
     if not valid_conversation(
@@ -1250,20 +1079,12 @@ def chat_submit(
             owner_id
         )
 
-    history = get_messages(
-        conversation_id
-    )
-
     display_message = (
-        message
-        or "Please describe this image."
+        message or "Please describe this image."
     )
 
     if image_path:
-
         display_message += "\n\n📎 Image attached"
-
-    # Save user message
 
     save_message(
         conversation_id,
@@ -1275,26 +1096,16 @@ def chat_submit(
         conversation_id
     )
 
-    conversations = get_conversations(
-        owner_id
-    )
-
-    current_display = history
-
-    # Show user message immediately
-
     yield (
-        current_display,
+        history,
         "",
         None,
         conversation_id,
         gr.update(
-            choices=conversations,
+            choices=get_conversations(owner_id),
             value=conversation_id
         )
     )
-
-    # Quick calculations
 
     quick = (
         quick_calculation(message)
@@ -1337,15 +1148,12 @@ def chat_submit(
 
             final_answer = partial
 
-            temporary_history = (
-                history
-                + [
-                    {
-                        "role": "assistant",
-                        "content": partial
-                    }
-                ]
-            )
+            temporary_history = history + [
+                {
+                    "role": "assistant",
+                    "content": partial
+                }
+            ]
 
             yield (
                 temporary_history,
@@ -1408,13 +1216,11 @@ def generate_image(prompt, steps):
     prompt = (prompt or "").strip()
 
     if not prompt:
-
         raise gr.Error(
             "Please enter an image description."
         )
 
     if len(prompt) > 1800:
-
         raise gr.Error(
             "Image prompt must be under 1,800 characters."
         )
@@ -1423,7 +1229,6 @@ def generate_image(prompt, steps):
         CLOUDFLARE_API_TOKEN
         and CLOUDFLARE_ACCOUNT_ID
     ):
-
         raise gr.Error(
             "Configure Cloudflare API credentials in Render."
         )
@@ -1481,11 +1286,9 @@ def generate_image(prompt, steps):
                 )
 
             if isinstance(encoded, list):
-
                 image_bytes = bytes(encoded)
 
             else:
-
                 image_bytes = base64.b64decode(
                     encoded
                 )
@@ -1495,10 +1298,7 @@ def generate_image(prompt, steps):
             image_bytes = response.content
 
         if not image_bytes:
-
-            raise RuntimeError(
-                "Empty image returned."
-            )
+            raise RuntimeError("Empty image returned.")
 
         output_dir = (
             Path(tempfile.gettempdir())
@@ -1511,7 +1311,7 @@ def generate_image(prompt, steps):
         )
 
         output = output_dir / (
-            f"alpha_{time.time_ns()}.jpg"
+            f"alpha_{time.time_ns()}.png"
         )
 
         output.write_bytes(
@@ -1532,7 +1332,7 @@ def generate_image(prompt, steps):
 
 
 # ============================================================
-# USER INTERFACE
+# CUSTOM DESIGN
 # ============================================================
 
 CUSTOM_CSS = """
@@ -1559,16 +1359,20 @@ CUSTOM_CSS = """
 """
 
 
+# ============================================================
+# GRADIO INTERFACE
+# ============================================================
+
 with gr.Blocks(
     title="Alpha AI — Think Beyond Limits"
 ) as demo:
 
-    # BrowserState stores the owner ID in browser storage.
-    # This allows the same browser to reopen its chats.
+    # BrowserState has been removed.
+    # This uses ordinary Gradio session state instead.
+    # The owner ID is retained during the current session.
 
-    browser_owner = gr.BrowserState(
-        value="",
-        storage_key="alpha_browser_owner"
+    browser_owner = gr.State(
+        value=str(uuid.uuid4())
     )
 
     active_chat = gr.State(None)
@@ -1636,9 +1440,7 @@ with gr.Blocks(
                     with gr.Row():
 
                         message_box = gr.Textbox(
-                            placeholder=(
-                                "Ask Alpha anything..."
-                            ),
+                            placeholder="Ask Alpha anything...",
                             label="Message",
                             lines=2,
                             scale=8
@@ -1669,9 +1471,7 @@ with gr.Blocks(
 
             image_prompt = gr.Textbox(
                 label="Image description",
-                placeholder=(
-                    "A futuristic city on Mars..."
-                ),
+                placeholder="A futuristic city on Mars...",
                 lines=3
             )
 
@@ -1710,7 +1510,7 @@ with gr.Blocks(
             )
 
     # ========================================================
-    # EVENT CONNECTIONS
+    # INITIALIZE APP
     # ========================================================
 
     demo.load(
@@ -1726,6 +1526,10 @@ with gr.Blocks(
         ]
     )
 
+    # ========================================================
+    # NEW CHAT
+    # ========================================================
+
     new_chat_btn.click(
         create_new_chat,
         inputs=[
@@ -1739,6 +1543,10 @@ with gr.Blocks(
         ]
     )
 
+    # ========================================================
+    # SELECT CHAT
+    # ========================================================
+
     chat_selector.change(
         select_chat,
         inputs=[
@@ -1751,6 +1559,10 @@ with gr.Blocks(
         ]
     )
 
+    # ========================================================
+    # RENAME CHAT
+    # ========================================================
+
     rename_btn.click(
         rename_chat_action,
         inputs=[
@@ -1762,6 +1574,10 @@ with gr.Blocks(
             chat_selector
         ]
     )
+
+    # ========================================================
+    # DELETE CHAT
+    # ========================================================
 
     delete_btn.click(
         delete_chat_action,
@@ -1776,7 +1592,11 @@ with gr.Blocks(
         ]
     )
 
-    send_event = send_btn.click(
+    # ========================================================
+    # SEND MESSAGE
+    # ========================================================
+
+    send_btn.click(
         chat_submit,
         inputs=[
             message_box,
@@ -1791,8 +1611,13 @@ with gr.Blocks(
             active_chat,
             chat_selector
         ],
-        concurrency_limit=1
+        concurrency_limit=1,
+        concurrency_id="alpha_chat"
     )
+
+    # ========================================================
+    # ENTER TO SEND
+    # ========================================================
 
     message_box.submit(
         chat_submit,
@@ -1809,7 +1634,8 @@ with gr.Blocks(
             active_chat,
             chat_selector
         ],
-        concurrency_limit=1
+        concurrency_limit=1,
+        concurrency_id="alpha_chat"
     )
 
     gr.Markdown(
