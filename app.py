@@ -358,8 +358,6 @@ CUSTOM_CSS = """
 
 with gr.Blocks(
     title="Alpha AI — Think Beyond Limits",
-    theme=gr.themes.Soft(primary_hue="blue", secondary_hue="purple"),
-    css=CUSTOM_CSS,
 ) as demo:
     gr.Markdown("# 🚀 Alpha AI", elem_id="alpha-title")
     gr.Markdown("### Think Beyond Limits · Chat • Images • Videos", elem_id="alpha-subtitle")
@@ -368,7 +366,6 @@ with gr.Blocks(
         with gr.Tab("💬 Chat"):
             chatbot = gr.Chatbot(
                 label="Alpha conversation",
-                type="messages",
                 height=520,
                 avatar_images=(None, None),
             )
@@ -455,4 +452,6 @@ if __name__ == "__main__":
         server_name="0.0.0.0",
         server_port=PORT,
         show_error=True,
+        theme=gr.themes.Soft(primary_hue="blue", secondary_hue="purple"),
+        css=CUSTOM_CSS,
     )
