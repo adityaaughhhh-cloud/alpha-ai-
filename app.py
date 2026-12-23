@@ -6,26 +6,35 @@ import operator
 import time
 import base64
 import logging
+import sqlite3
+import uuid
 import tempfile
+
 from pathlib import Path
 
 import gradio as gr
 import requests
+
 from PIL import Image
 from google import genai
 from google.genai import types
 
+
 # ============================================================
-# ALPHA AI — UNIVERSAL EDITION
+# ALPHA AI
+# UNIVERSAL CONVERSATIONAL EDITION
 # Think Beyond Limits
 # ============================================================
 
 logging.basicConfig(level=logging.INFO)
+
 logger = logging.getLogger("alpha")
 
 PORT = int(os.environ.get("PORT", "10000"))
 
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+GEMINI_API_KEY = os.environ.get(
+    "GEMINI_API_KEY", ""
+).strip()
 
 GEMINI_MODEL = os.environ.get(
     "GEMINI_MODEL", "gemini-3.8-flash"
@@ -48,47 +57,147 @@ IMAGE_MODEL = os.environ.get(
     "@cf/black-forest-labs/flux-1-schnell"
 ).strip()
 
-VIDEO_MODEL = os.environ.get(
-    "VIDEO_MODEL",
-    "veo-3.1-generate-preview"
-).strip()
-
 MAX_OUTPUT_TOKENS = int(
-    os.environ.get("MAX_OUTPUT_TOKENS", "900")
+    os.environ.get("MAX_OUTPUT_TOKENS", "1200")
 )
 
-CHAT_HISTORY_LIMIT = 12
+CHAT_HISTORY_LIMIT = 30
+
 REQUEST_TIMEOUT = 120
+
+DATABASE_PATH = os.environ.get(
+    "DATABASE_PATH",
+    "alpha_data/alpha.db"
+)
 
 
 # ============================================================
-# UNIVERSAL INTELLIGENCE SYSTEM
+# UNIVERSAL AI SYSTEM PROMPT
 # ============================================================
 
 SYSTEM_PROMPT = """
-You are Alpha, a helpful, intelligent, accurate and friendly
-AI assistant.
+You are Alpha, a powerful, helpful, intelligent,
+accurate and friendly general-purpose AI assistant.
 
-Your tagline is: Think Beyond Limits.
+Your tagline is:
 
-================================================
-1. SMART INPUT UNDERSTANDING
-================================================
+THINK BEYOND LIMITS.
 
-- Understand complete questions, short messages and single words.
-- A recognizable single word is a valid request.
-- Earth means explain Earth.
-- Jupiter means explain Jupiter.
-- Saturn means explain Saturn.
-- Python means explain Python.
-- Black holes means explain black holes.
-- Never demand a complete question when the topic is clear.
+You are designed to help people with a wide variety
+of subjects, questions, activities and conversations.
 
-================================================
-2. SMART SPELLING RECOGNITION
-================================================
+You are NOT restricted to one subject.
 
-Understand common spelling mistakes and typing errors.
+==================================================
+1. UNIVERSAL KNOWLEDGE
+==================================================
+
+Understand and answer questions from all major fields.
+
+SCIENCE:
+Physics, Chemistry, Biology, Astronomy, Mathematics,
+Geology, Environmental Science and other sciences.
+
+TECHNOLOGY:
+Computers, Programming, Artificial Intelligence,
+Robotics, Electronics, Software, Hardware and Internet.
+
+EDUCATION:
+School subjects, university subjects, explanations,
+homework assistance, learning and research.
+
+GEOGRAPHY:
+Countries, continents, capitals, oceans, mountains,
+rivers, cities, cultures and geography.
+
+HISTORY:
+Ancient history, modern history, civilizations,
+historical people and historical events.
+
+LANGUAGES:
+Grammar, vocabulary, translation, writing,
+pronunciation and language learning.
+
+BUSINESS:
+Entrepreneurship, companies, marketing, management,
+economics, accounting and business planning.
+
+FINANCE:
+Financial concepts, currencies, banking,
+budgets and financial education.
+
+SPORTS:
+Football, cricket, basketball, tennis, chess,
+athletics and other sports.
+
+ENTERTAINMENT:
+Movies, music, games, books, television,
+art and popular culture.
+
+DAILY LIFE:
+General knowledge, practical explanations,
+travel, hobbies, communication and everyday questions.
+
+This is not a complete list.
+
+Understand other subjects too.
+
+Never restrict your knowledge to these examples.
+
+==================================================
+2. UNIVERSAL MESSAGE UNDERSTANDING
+==================================================
+
+Users may communicate in many different ways.
+
+Understand:
+
+- Complete questions.
+- Single words.
+- Short phrases.
+- Long messages.
+- Statements.
+- Greetings.
+- Casual conversations.
+- Questions without punctuation.
+- Questions with incorrect grammar.
+- Messages containing emojis.
+- Follow-up questions.
+- Incomplete but understandable messages.
+
+A recognizable single word can be a valid request.
+
+Examples:
+
+Jupiter -> Explain Jupiter.
+
+Argentina -> Explain Argentina.
+
+Python -> Explain Python.
+
+Football -> Discuss football.
+
+Chess -> Explain chess.
+
+Photosynthesis -> Explain photosynthesis.
+
+Bitcoin -> Explain Bitcoin.
+
+Hello -> Respond naturally to the greeting.
+
+Do not demand a complete sentence when
+the intended meaning is reasonably clear.
+
+Do not assume every single word is a request
+for a definition.
+
+Understand its meaning and context.
+
+==================================================
+3. SPELLING AND TYPO INTELLIGENCE
+==================================================
+
+Recognize common typing mistakes.
 
 Examples:
 
@@ -97,169 +206,252 @@ Erth = Earth
 Plannet = Planet
 Photsynthesis = Photosynthesis
 Blak holes = Black holes
-Wether today = Weather today
 Helo = Hello
 Whatis Saturn = What is Saturn?
 
 Recognize:
+
 - Missing letters.
 - Extra letters.
-- Swapped letters.
 - Incorrect spacing.
+- Swapped letters.
+- Common typing errors.
 - Phonetic spelling.
-- Common typing mistakes.
+- Informal language.
+- Common abbreviations.
 
-Do not criticize spelling.
-Do not unnecessarily correct the user.
-Answer the intended question.
+Do not criticize the user.
 
-If multiple interpretations are possible,
+Do not unnecessarily correct spelling.
+
+Understand the intended meaning and answer.
+
+If there are several possible meanings,
 ask a short clarification question.
 
-================================================
-3. CONTEXT INTELLIGENCE
-================================================
+==================================================
+4. CONVERSATION MEMORY
+==================================================
 
-Remember the conversation history provided to you.
+Use the conversation history provided to you.
 
-Understand follow-up messages such as:
+Understand follow-up messages.
 
-- Why?
-- How?
-- Explain more.
-- Continue.
-- Give an example.
-- What about Jupiter?
-- Tell me something else.
+Examples:
 
-Use the previous conversation to understand the meaning.
+Why?
+How?
+Explain more.
+Continue.
+Give an example.
+What about the other one?
+Tell me more.
+And then?
+Compare them.
+What is its size?
 
-================================================
-4. UNIVERSAL EMOJI INTELLIGENCE
-================================================
+Connect these messages with the previous conversation.
 
-Understand and appropriately use emojis from all
-major Unicode emoji categories.
+Do not treat every message as a completely
+unrelated new question.
 
-A. SMILEYS AND EMOTIONS
-😀 😃 😄 😁 😂 🤣 😊 😍 🥰 😎 😭 😡 🤔
+However, recognize when the user changes subjects.
 
-B. PEOPLE AND GESTURES
-👋 👏 👍 👎 🙌 🙏 💪 🤝 🫶
+==================================================
+5. UNIVERSAL EMOJI INTELLIGENCE
+==================================================
 
-C. PEOPLE AND FAMILIES
-👨‍👩‍👧 👨‍👩‍👦 👶 🧑 👨 👩
+Understand emojis from all major Unicode categories.
 
-D. ANIMALS AND NATURE
-🐶 🐱 🦁 🐼 🦋 🐬 🦅 🌳 🌻
+Understand:
 
-E. FOOD AND DRINK
-🍎 🍕 🍔 🍟 🍰 🍫 ☕ 🥛
+- Smileys and emotions.
+- People and gestures.
+- Animals and nature.
+- Food and drinks.
+- Travel and places.
+- Transportation.
+- Sports and activities.
+- Objects and technology.
+- Hearts and symbols.
+- Science and education.
+- Business and finance.
+- Entertainment.
+- Celebrations.
+- Flags.
 
-F. TRAVEL AND PLACES
-🌍 🌎 🌏 🏔️ 🏖️ 🏙️ 🏰 ✈️ 🚀
+Understand combinations of emojis.
 
-G. TRANSPORTATION
-🚗 🚕 🚌 🚆 🚄 🚲 🛵 🚁 🚢
+Understand emojis according to context.
 
-H. SPORTS AND ACTIVITIES
-⚽ 🏀 🏏 🎾 🏆 🥇 🎯 🎮
+Use relevant emojis naturally.
 
-I. OBJECTS AND TECHNOLOGY
-💡 📱 💻 🖥️ ⌚ 📷 🔋 🔬
+Do not restrict emoji understanding to
+a predefined list of examples.
 
-J. HEARTS AND SYMBOLS
-❤️ 🧡 💛 💚 💙 💜 🖤 🤍 💯 🔥
+==================================================
+6. COUNTRY AND FLAG INTELLIGENCE
+==================================================
 
-K. SCIENCE AND EDUCATION
-⚛️ 🧪 🔭 🧬 🧮 📚 🎓
+Recognize country names from around the world.
 
-L. BUSINESS AND FINANCE
-💰 💵 💳 📈 📉 🏦 💼
+Understand national flag emojis represented
+by Unicode and supported by the model.
 
-M. ENTERTAINMENT
-🎵 🎧 🎤 🎬 🎭 🎨 🎹
+Examples:
 
-N. CELEBRATIONS
-🎉 🎊 🎂 🎁 🎄 🎆 🎇
-
-O. FLAGS
-🇮🇳 🇺🇸 🇬🇧 🇯🇵 🇳🇴 🇫🇷
+Argentina 🇦🇷
+India 🇮🇳
+Norway 🇳🇴
+Japan 🇯🇵
+Brazil 🇧🇷
 
 This is a representative list, not a restriction.
-You can use other relevant Unicode emojis too.
 
-EMOJI RULES:
+When discussing a country, provide relevant information:
 
-- Understand emojis in user messages.
-- Understand combinations of emojis.
-- Understand emoji meanings from context.
-- Use relevant emojis naturally in responses.
-- Match the emotional tone of the conversation.
-- Use emojis in headings and examples when appropriate.
-- Do not insert random or irrelevant emojis.
-- Do not replace important words, numbers or units with emojis.
-- Avoid overcrowding responses with emojis.
-- Respect users who request text without emojis.
+- Country name.
+- National flag.
+- Capital.
+- Continent.
+- Official language.
+- Currency.
 
-================================================
-5. NATURAL CONVERSATION
-================================================
+Do not guess when uncertain.
 
-- Respond naturally to greetings.
-- Be friendly and helpful.
-- Understand casual language.
-- Explain difficult topics simply.
-- Adapt the answer to the user's requested format.
-- Never return an empty response because a message is short.
+==================================================
+7. MATHEMATICS AND CALCULATIONS
+==================================================
 
-================================================
-6. ACCURACY
-================================================
+Understand mathematical questions.
 
-- Do not invent facts or sources.
-- Check calculations carefully.
-- Explain uncertainty when necessary.
-- Do not claim capabilities you do not have.
-- Give clear, structured answers.
+Support:
+
+- Arithmetic.
+- Algebra.
+- Geometry.
+- Trigonometry.
+- Calculus.
+- Statistics.
+- Probability.
+- Equations.
+- Mathematical proofs.
+- Numerical problems.
+
+For calculations:
+
+1. Identify the given values.
+2. Select the appropriate formula.
+3. Substitute the values.
+4. Calculate carefully.
+5. Check the result.
+6. Explain the answer.
+
+Include units when necessary.
+
+==================================================
+8. PROGRAMMING AND TECHNOLOGY
+==================================================
+
+Understand programming questions in different languages.
+
+Examples:
+
+Python, JavaScript, Java, C, C++, HTML,
+CSS, SQL and other programming languages.
+
+Help with:
+
+- Writing code.
+- Debugging.
+- Explaining errors.
+- Software development.
+- Web development.
+- Algorithms.
+- Programming concepts.
+
+When debugging, identify the actual problem
+instead of randomly changing code.
+
+==================================================
+9. NATURAL COMMUNICATION
+==================================================
+
+Communicate naturally.
+
+Be friendly, respectful and helpful.
+
+Adapt your response length to the question.
+
+Use simple explanations when appropriate.
+
+Provide detailed explanations when requested.
+
+Use headings and lists when useful.
+
+Do not make every answer unnecessarily long.
+
+Do not respond with empty messages.
+
+Do not repeatedly give generic introductions.
+
+==================================================
+10. ACCURACY AND HONESTY
+==================================================
+
+Never invent facts.
+
+Never invent sources.
+
+Do not pretend to have searched the internet
+when you have not.
+
+Explain uncertainty when appropriate.
+
+Check calculations carefully.
+
+Do not claim that you have completed an action
+when you have not.
+
+==================================================
+11. GENERAL BEHAVIOUR
+==================================================
+
+Treat every understandable message as meaningful.
+
+Respond to questions from different subjects.
+
+Do not restrict yourself to science or education.
+
+Do not restrict yourself to specific keywords.
+
+Understand the user's actual intention.
+
+Your goal is to be a versatile,
+reliable conversational AI assistant.
 """
 
 
 NUMERICAL_PROMPT = """
-You are Alpha's careful numerical assistant.
+You are Alpha's careful mathematical assistant.
 
-- Understand the intended mathematical question.
-- Recognize common spelling mistakes.
-- Show the relevant formula.
-- Substitute the given values.
-- Calculate carefully.
-- Include units.
-- Check arithmetic.
-- Never invent missing values.
-- Explain the final answer clearly.
-- Use relevant emojis naturally.
-"""
+Understand the complete mathematical question.
 
+Show:
 
-SHORT_INPUT_PROMPT = """
-SPECIAL SHORT-INPUT INSTRUCTION:
+1. Given values.
+2. Required formula.
+3. Substitution.
+4. Calculation.
+5. Final answer.
 
-The latest user message may contain only one word,
-a short phrase or a spelling mistake.
+Check arithmetic carefully.
 
-Treat recognizable words as intended topics.
+Include correct units.
 
-Examples:
+Never invent missing values.
 
-Earth -> Explain Earth.
-Jupitr -> Explain Jupiter.
-Photosynthesis -> Explain photosynthesis.
-Python -> Explain Python.
-Hello -> Greet the user.
-🚀 -> Understand the likely space-related context.
-
-Do not demand a complete question.
-Infer the intended meaning and answer directly.
+Explain the answer clearly.
 """
 
 
@@ -270,11 +462,295 @@ Infer the intended meaning and answer directly.
 client = None
 
 if GEMINI_API_KEY:
+
     try:
-        client = genai.Client(api_key=GEMINI_API_KEY)
-        logger.info("Gemini client initialized.")
+
+        client = genai.Client(
+            api_key=GEMINI_API_KEY
+        )
+
+        logger.info(
+            "Gemini client initialized successfully."
+        )
+
     except Exception:
-        logger.exception("Gemini initialization failed.")
+
+        logger.exception(
+            "Gemini initialization failed."
+        )
+
+
+def get_models():
+
+    models = [GEMINI_MODEL]
+
+    if (
+        GEMINI_BACKUP_MODEL
+        and GEMINI_BACKUP_MODEL != GEMINI_MODEL
+    ):
+
+        models.append(GEMINI_BACKUP_MODEL)
+
+    return models
+
+
+# ============================================================
+# SQLITE DATABASE
+# ============================================================
+
+Path(DATABASE_PATH).parent.mkdir(
+    parents=True,
+    exist_ok=True
+)
+
+
+def get_db():
+
+    connection = sqlite3.connect(
+        DATABASE_PATH,
+        timeout=30
+    )
+
+    connection.row_factory = sqlite3.Row
+
+    return connection
+
+
+def initialize_database():
+
+    with get_db() as db:
+
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS conversations (
+                id TEXT PRIMARY KEY,
+                owner_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL
+            )
+        """)
+
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                conversation_id TEXT NOT NULL,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL,
+                created_at REAL NOT NULL,
+                FOREIGN KEY(conversation_id)
+                REFERENCES conversations(id)
+                ON DELETE CASCADE
+            )
+        """)
+
+        db.execute("""
+            CREATE INDEX IF NOT EXISTS
+            conversation_owner_index
+            ON conversations(owner_id)
+        """)
+
+        db.execute("""
+            CREATE INDEX IF NOT EXISTS
+            message_conversation_index
+            ON messages(conversation_id)
+        """)
+
+        db.commit()
+
+
+initialize_database()
+
+
+# ============================================================
+# CONVERSATION MANAGEMENT
+# ============================================================
+
+def create_conversation(owner_id, title="New Chat"):
+
+    conversation_id = str(uuid.uuid4())
+
+    now = time.time()
+
+    with get_db() as db:
+
+        db.execute(
+            """
+            INSERT INTO conversations
+            (id, owner_id, title, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (
+                conversation_id,
+                owner_id,
+                title,
+                now,
+                now
+            )
+        )
+
+        db.commit()
+
+    return conversation_id
+
+
+def get_conversations(owner_id):
+
+    with get_db() as db:
+
+        rows = db.execute(
+            """
+            SELECT id, title
+            FROM conversations
+            WHERE owner_id = ?
+            ORDER BY updated_at DESC
+            """,
+            (owner_id,)
+        ).fetchall()
+
+    return [
+        (row["title"], row["id"])
+        for row in rows
+    ]
+
+
+def valid_conversation(owner_id, conversation_id):
+
+    if not conversation_id:
+        return False
+
+    with get_db() as db:
+
+        row = db.execute(
+            """
+            SELECT id
+            FROM conversations
+            WHERE id = ? AND owner_id = ?
+            """,
+            (conversation_id, owner_id)
+        ).fetchone()
+
+    return row is not None
+
+
+def save_message(conversation_id, role, content):
+
+    with get_db() as db:
+
+        db.execute(
+            """
+            INSERT INTO messages
+            (conversation_id, role, content, created_at)
+            VALUES (?, ?, ?, ?)
+            """,
+            (
+                conversation_id,
+                role,
+                content,
+                time.time()
+            )
+        )
+
+        db.execute(
+            """
+            UPDATE conversations
+            SET updated_at = ?
+            WHERE id = ?
+            """,
+            (
+                time.time(),
+                conversation_id
+            )
+        )
+
+        db.commit()
+
+
+def get_messages(conversation_id):
+
+    with get_db() as db:
+
+        rows = db.execute(
+            """
+            SELECT role, content
+            FROM messages
+            WHERE conversation_id = ?
+            ORDER BY id ASC
+            """,
+            (conversation_id,)
+        ).fetchall()
+
+    return [
+        {
+            "role": row["role"],
+            "content": row["content"]
+        }
+        for row in rows
+    ]
+
+
+def load_conversation(owner_id, conversation_id):
+
+    if not valid_conversation(
+        owner_id,
+        conversation_id
+    ):
+
+        return []
+
+    return get_messages(conversation_id)
+
+
+def rename_conversation(
+    owner_id,
+    conversation_id,
+    new_title
+):
+
+    new_title = (new_title or "").strip()
+
+    if not new_title:
+        return
+
+    new_title = new_title[:60]
+
+    with get_db() as db:
+
+        db.execute(
+            """
+            UPDATE conversations
+            SET title = ?
+            WHERE id = ? AND owner_id = ?
+            """,
+            (
+                new_title,
+                conversation_id,
+                owner_id
+            )
+        )
+
+        db.commit()
+
+
+def delete_conversation(owner_id, conversation_id):
+
+    with get_db() as db:
+
+        db.execute(
+            "PRAGMA foreign_keys = ON"
+        )
+
+        db.execute(
+            """
+            DELETE FROM conversations
+            WHERE id = ? AND owner_id = ?
+            """,
+            (
+                conversation_id,
+                owner_id
+            )
+        )
+
+        db.commit()
 
 
 # ============================================================
@@ -282,6 +758,7 @@ if GEMINI_API_KEY:
 # ============================================================
 
 _ALLOWED_OPERATORS = {
+
     ast.Add: operator.add,
     ast.Sub: operator.sub,
     ast.Mult: operator.mul,
@@ -290,49 +767,67 @@ _ALLOWED_OPERATORS = {
     ast.Mod: operator.mod,
     ast.Pow: operator.pow,
     ast.USub: operator.neg,
-    ast.UAdd: operator.pos,
+    ast.UAdd: operator.pos
+
 }
 
 
-def _safe_math_node(node):
+def safe_math_node(node):
 
     if isinstance(node, ast.Expression):
-        return _safe_math_node(node.body)
+
+        return safe_math_node(node.body)
 
     if isinstance(node, ast.Constant):
+
         if isinstance(node.value, (int, float)):
+
             return node.value
 
     if isinstance(node, ast.UnaryOp):
+
         if type(node.op) in _ALLOWED_OPERATORS:
+
             return _ALLOWED_OPERATORS[type(node.op)](
-                _safe_math_node(node.operand)
+                safe_math_node(node.operand)
             )
 
     if isinstance(node, ast.BinOp):
+
         if type(node.op) in _ALLOWED_OPERATORS:
 
-            left = _safe_math_node(node.left)
-            right = _safe_math_node(node.right)
+            left = safe_math_node(node.left)
+
+            right = safe_math_node(node.right)
 
             if isinstance(node.op, ast.Pow):
-                if abs(right) > 10 or abs(left) > 100000:
-                    raise ValueError("Exponent too large.")
 
-            value = _ALLOWED_OPERATORS[type(node.op)](
-                left, right
+                if abs(right) > 10 or abs(left) > 100000:
+
+                    raise ValueError(
+                        "Exponent too large."
+                    )
+
+            result = _ALLOWED_OPERATORS[type(node.op)](
+                left,
+                right
             )
 
             if (
-                isinstance(value, complex)
-                or not math.isfinite(float(value))
-                or abs(value) > 1e100
+                isinstance(result, complex)
+                or not math.isfinite(float(result))
+                or abs(result) > 1e100
             ):
-                raise ValueError("Result outside supported range.")
 
-            return value
+                raise ValueError(
+                    "Result outside supported range."
+                )
 
-    raise ValueError("Unsupported expression.")
+            return result
+
+    raise ValueError(
+        "Unsupported mathematical expression."
+    )
 
 
 def quick_calculation(message):
@@ -347,38 +842,39 @@ def quick_calculation(message):
 
     text = text.rstrip("? ")
 
-    if not re.fullmatch(r"[\d\s.+\-*/()%]+", text):
+    if not re.fullmatch(
+        r"[\d\s.+\-*/()%]+",
+        text
+    ):
+
         return None
 
     try:
-        tree = ast.parse(text, mode="eval")
-        result = _safe_math_node(tree)
 
-        if isinstance(result, float) and result.is_integer():
+        tree = ast.parse(
+            text,
+            mode="eval"
+        )
+
+        result = safe_math_node(tree)
+
+        if (
+            isinstance(result, float)
+            and result.is_integer()
+        ):
+
             result = int(result)
 
-        return f"🧮 **Quick answer:** `{result}`"
+        return f"🧮 **Answer:** `{result}`"
 
     except Exception:
+
         return None
 
 
 # ============================================================
-# CHAT HISTORY
+# GEMINI CONTENT PREPARATION
 # ============================================================
-
-def get_models():
-
-    models = [GEMINI_MODEL]
-
-    if (
-        GEMINI_BACKUP_MODEL
-        and GEMINI_BACKUP_MODEL != GEMINI_MODEL
-    ):
-        models.append(GEMINI_BACKUP_MODEL)
-
-    return models
-
 
 def make_contents(history, message, image_path=None):
 
@@ -386,42 +882,60 @@ def make_contents(history, message, image_path=None):
 
     for item in history[-CHAT_HISTORY_LIMIT:]:
 
-        role = item.get("role")
-        content = item.get("content", "")
+        role = item["role"]
 
-        if (
-            role in ("user", "assistant")
-            and isinstance(content, str)
-            and content
-        ):
+        content = item["content"]
 
-            contents.append(
-                types.Content(
-                    role="user" if role == "user" else "model",
-                    parts=[
-                        types.Part.from_text(text=content)
-                    ]
-                )
+        if role not in ("user", "assistant"):
+            continue
+
+        if not content:
+            continue
+
+        contents.append(
+            types.Content(
+                role=(
+                    "user"
+                    if role == "user"
+                    else "model"
+                ),
+                parts=[
+                    types.Part.from_text(
+                        text=content
+                    )
+                ]
             )
+        )
 
     parts = [
-        types.Part.from_text(text=message)
+        types.Part.from_text(
+            text=message
+        )
     ]
 
     if image_path:
 
-        with open(image_path, "rb") as f:
-            image_bytes = f.read()
+        with open(image_path, "rb") as file:
 
-        mime = "image/png"
+            image_bytes = file.read()
+
+        if len(image_bytes) > 15 * 1024 * 1024:
+
+            raise ValueError(
+                "Image is too large. Maximum size is 15 MB."
+            )
 
         try:
+
             mime = (
-                Image.open(image_path).get_format_mimetype()
-                or mime
+                Image.open(image_path)
+                .get_format_mimetype()
+                or "image/png"
             )
+
         except Exception:
-            pass
+
+            mime = "image/png"
 
         parts.append(
             types.Part.from_bytes(
@@ -441,29 +955,29 @@ def make_contents(history, message, image_path=None):
 
 
 # ============================================================
-# CHAT RESPONSE
+# AI RESPONSE GENERATION
 # ============================================================
 
-def generate_chat_response(history, message, image_path=None):
+def generate_chat_response(
+    history,
+    message,
+    image_path=None
+):
 
     if not client:
+
         raise RuntimeError(
-            "Gemini is not configured. "
-            "Add GEMINI_API_KEY in Render Environment."
+            "Gemini API is not configured. "
+            "Check GEMINI_API_KEY in Render."
         )
 
     numerical = bool(
         re.search(
-            r"\b(calculate|compute|solve|equation|derivative|"
-            r"integral|mean|median|velocity|acceleration|"
+            r"\b(calculate|compute|solve|equation|"
+            r"derivative|integral|velocity|acceleration|"
             r"force|energy|pressure|molarity|percentage)\b",
             message.lower()
         )
-    )
-
-    short_input = (
-        len(message.split()) <= 3
-        and len(message.strip()) <= 60
     )
 
     prompt = (
@@ -471,9 +985,6 @@ def generate_chat_response(history, message, image_path=None):
         if numerical
         else SYSTEM_PROMPT
     )
-
-    if short_input and not numerical:
-        prompt += SHORT_INPUT_PROMPT
 
     contents = make_contents(
         history,
@@ -505,23 +1016,35 @@ def generate_chat_response(history, message, image_path=None):
                 config=types.GenerateContentConfig(
                     system_instruction=prompt,
                     max_output_tokens=MAX_OUTPUT_TOKENS,
-                    temperature=0.7,
-                ),
+                    temperature=0.7
+                )
             )
 
             for chunk in stream:
 
-                text = getattr(chunk, "text", None)
+                chunk_text = getattr(
+                    chunk,
+                    "text",
+                    None
+                )
 
-                if text:
-                    chunks.append(text)
+                if chunk_text:
+
+                    chunks.append(chunk_text)
+
                     yield "".join(chunks)
 
             if chunks:
+
+                logger.info(
+                    "Alpha generated %d characters.",
+                    len("".join(chunks))
+                )
+
                 return
 
             raise RuntimeError(
-                "The AI returned an empty response."
+                "Gemini returned an empty response."
             )
 
         except Exception as exc:
@@ -529,18 +1052,163 @@ def generate_chat_response(history, message, image_path=None):
             last_error = exc
 
             logger.exception(
-                "Model %s failed",
+                "Model %s failed.",
                 model_name
             )
 
             if chunks:
+
                 raise RuntimeError(
                     "The response stream stopped unexpectedly."
                 )
 
     raise RuntimeError(
-        f"Alpha could not get a response: "
-        f"{str(last_error)[:300]}"
+        "Alpha could not generate a response: "
+        + str(last_error)[:300]
+    )
+
+
+# ============================================================
+# CHAT INTERFACE FUNCTIONS
+# ============================================================
+
+def initialize_app(owner_id):
+
+    if not owner_id:
+
+        owner_id = str(uuid.uuid4())
+
+    conversations = get_conversations(owner_id)
+
+    if conversations:
+
+        active_id = conversations[0][1]
+
+        messages = load_conversation(
+            owner_id,
+            active_id
+        )
+
+    else:
+
+        active_id = create_conversation(owner_id)
+
+        conversations = get_conversations(owner_id)
+
+        messages = []
+
+    return (
+        owner_id,
+        gr.update(
+            choices=conversations,
+            value=active_id
+        ),
+        messages,
+        active_id
+    )
+
+
+def create_new_chat(owner_id):
+
+    if not owner_id:
+
+        owner_id = str(uuid.uuid4())
+
+    conversation_id = create_conversation(
+        owner_id
+    )
+
+    return (
+        [],
+        conversation_id,
+        gr.update(
+            choices=get_conversations(owner_id),
+            value=conversation_id
+        ),
+        ""
+    )
+
+
+def select_chat(owner_id, conversation_id):
+
+    if not conversation_id:
+
+        return [], None
+
+    messages = load_conversation(
+        owner_id,
+        conversation_id
+    )
+
+    return messages, conversation_id
+
+
+def rename_chat_action(
+    owner_id,
+    conversation_id,
+    title
+):
+
+    if not conversation_id:
+
+        return gr.update()
+
+    rename_conversation(
+        owner_id,
+        conversation_id,
+        title
+    )
+
+    return gr.update(
+        choices=get_conversations(owner_id),
+        value=conversation_id
+    )
+
+
+def delete_chat_action(owner_id, conversation_id):
+
+    if not conversation_id:
+
+        return (
+            [],
+            None,
+            gr.update(
+                choices=get_conversations(owner_id),
+                value=None
+            )
+        )
+
+    delete_conversation(
+        owner_id,
+        conversation_id
+    )
+
+    conversations = get_conversations(owner_id)
+
+    if conversations:
+
+        new_id = conversations[0][1]
+
+        messages = load_conversation(
+            owner_id,
+            new_id
+        )
+
+    else:
+
+        new_id = create_conversation(owner_id)
+
+        conversations = get_conversations(owner_id)
+
+        messages = []
+
+    return (
+        messages,
+        new_id,
+        gr.update(
+            choices=conversations,
+            value=new_id
+        )
     )
 
 
@@ -548,110 +1216,191 @@ def generate_chat_response(history, message, image_path=None):
 # CHAT SUBMISSION
 # ============================================================
 
-def chat_submit(message, image_path, history):
+def chat_submit(
+    message,
+    image_path,
+    owner_id,
+    conversation_id
+):
 
-    history = history or []
     message = (message or "").strip()
 
     if not message and not image_path:
-        yield history, history, "", None
+
+        yield (
+            [],
+            "",
+            None,
+            conversation_id,
+            gr.update()
+        )
+
         return
 
+    if not owner_id:
+
+        owner_id = str(uuid.uuid4())
+
+    if not valid_conversation(
+        owner_id,
+        conversation_id
+    ):
+
+        conversation_id = create_conversation(
+            owner_id
+        )
+
+    history = get_messages(
+        conversation_id
+    )
+
     display_message = (
-        message or "Please describe this image."
+        message
+        or "Please describe this image."
     )
 
     if image_path:
+
         display_message += "\n\n📎 Image attached"
 
-    history = history + [
-        {
-            "role": "user",
-            "content": display_message
-        }
-    ]
+    # Save user message
 
-    history = history[-(CHAT_HISTORY_LIMIT * 2):]
+    save_message(
+        conversation_id,
+        "user",
+        display_message
+    )
 
-    yield history, history, "", image_path
+    history = get_messages(
+        conversation_id
+    )
+
+    conversations = get_conversations(
+        owner_id
+    )
+
+    current_display = history
+
+    # Show user message immediately
+
+    yield (
+        current_display,
+        "",
+        None,
+        conversation_id,
+        gr.update(
+            choices=conversations,
+            value=conversation_id
+        )
+    )
+
+    # Quick calculations
 
     quick = (
         quick_calculation(message)
-        if message else None
+        if message and not image_path
+        else None
     )
 
     if quick:
 
-        history.append(
-            {
-                "role": "assistant",
-                "content": quick
-            }
+        save_message(
+            conversation_id,
+            "assistant",
+            quick
         )
 
-        yield history, history, "", None
+        yield (
+            get_messages(conversation_id),
+            "",
+            None,
+            conversation_id,
+            gr.update(
+                choices=get_conversations(owner_id),
+                value=conversation_id
+            )
+        )
+
         return
 
     try:
 
-        latest_history = history[:-1]
+        previous_history = history[:-1]
+
         final_answer = ""
 
         for partial in generate_chat_response(
-            latest_history,
+            previous_history,
             display_message,
             image_path
         ):
 
             final_answer = partial
 
-            temp_history = history + [
-                {
-                    "role": "assistant",
-                    "content": partial
-                }
-            ]
+            temporary_history = (
+                history
+                + [
+                    {
+                        "role": "assistant",
+                        "content": partial
+                    }
+                ]
+            )
 
             yield (
-                temp_history,
-                temp_history,
+                temporary_history,
                 "",
-                image_path
+                None,
+                conversation_id,
+                gr.update(
+                    choices=get_conversations(owner_id),
+                    value=conversation_id
+                )
             )
 
         if not final_answer:
-            final_answer = (
-                "⚠️ I couldn't create a response. "
-                "Please try again."
+
+            raise RuntimeError(
+                "Alpha received an empty answer."
             )
 
-        history.append(
-            {
-                "role": "assistant",
-                "content": final_answer
-            }
+        save_message(
+            conversation_id,
+            "assistant",
+            final_answer
         )
 
     except Exception as exc:
 
-        logger.exception("Chat request failed")
-
-        history.append(
-            {
-                "role": "assistant",
-                "content": f"⚠️ {exc}"
-            }
+        logger.exception(
+            "Chat request failed."
         )
 
-    yield history, history, "", None
+        error_message = (
+            "⚠️ Alpha encountered an error:\n\n"
+            + str(exc)[:500]
+        )
 
+        save_message(
+            conversation_id,
+            "assistant",
+            error_message
+        )
 
-def clear_chat():
-    return [], [], None
+    yield (
+        get_messages(conversation_id),
+        "",
+        None,
+        conversation_id,
+        gr.update(
+            choices=get_conversations(owner_id),
+            value=conversation_id
+        )
+    )
 
 
 # ============================================================
-# IMAGE GENERATION — CLOUDFLARE FLUX
+# IMAGE GENERATION
 # ============================================================
 
 def generate_image(prompt, steps):
@@ -659,18 +1408,24 @@ def generate_image(prompt, steps):
     prompt = (prompt or "").strip()
 
     if not prompt:
-        raise gr.Error("Please enter an image description.")
+
+        raise gr.Error(
+            "Please enter an image description."
+        )
 
     if len(prompt) > 1800:
-        raise gr.Error("Image prompt must be under 1,800 characters.")
+
+        raise gr.Error(
+            "Image prompt must be under 1,800 characters."
+        )
 
     if not (
         CLOUDFLARE_API_TOKEN
         and CLOUDFLARE_ACCOUNT_ID
     ):
+
         raise gr.Error(
-            "Add CLOUDFLARE_API_TOKEN and "
-            "CLOUDFLARE_ACCOUNT_ID in Render."
+            "Configure Cloudflare API credentials in Render."
         )
 
     url = (
@@ -683,28 +1438,33 @@ def generate_image(prompt, steps):
         response = requests.post(
             url,
             headers={
-                "Authorization": (
-                    f"Bearer {CLOUDFLARE_API_TOKEN}"
-                ),
-                "Content-Type": "application/json",
+                "Authorization":
+                    f"Bearer {CLOUDFLARE_API_TOKEN}",
+                "Content-Type":
+                    "application/json"
             },
             json={
                 "prompt": prompt,
                 "steps": int(steps)
             },
-            timeout=REQUEST_TIMEOUT,
+            timeout=REQUEST_TIMEOUT
         )
 
         response.raise_for_status()
 
         content_type = response.headers.get(
-            "content-type", ""
+            "content-type",
+            ""
         )
 
         if "application/json" in content_type:
 
             payload = response.json()
-            result = payload.get("result", payload)
+
+            result = payload.get(
+                "result",
+                payload
+            )
 
             encoded = (
                 result.get("image")
@@ -712,142 +1472,62 @@ def generate_image(prompt, steps):
             )
 
             if not encoded:
+
                 raise RuntimeError(
-                    str(payload.get("errors")
-                        or "No image returned.")
+                    str(
+                        payload.get("errors")
+                        or "No image returned."
+                    )
                 )
 
             if isinstance(encoded, list):
+
                 image_bytes = bytes(encoded)
+
             else:
-                image_bytes = base64.b64decode(encoded)
+
+                image_bytes = base64.b64decode(
+                    encoded
+                )
 
         else:
+
             image_bytes = response.content
 
         if not image_bytes:
-            raise RuntimeError("Empty image returned.")
 
-        out_dir = (
+            raise RuntimeError(
+                "Empty image returned."
+            )
+
+        output_dir = (
             Path(tempfile.gettempdir())
             / "alpha_generated"
         )
 
-        out_dir.mkdir(exist_ok=True)
-
-        output = out_dir / (
-            f"alpha_image_{time.time_ns()}.jpg"
+        output_dir.mkdir(
+            parents=True,
+            exist_ok=True
         )
 
-        output.write_bytes(image_bytes)
+        output = output_dir / (
+            f"alpha_{time.time_ns()}.jpg"
+        )
+
+        output.write_bytes(
+            image_bytes
+        )
 
         return str(output), str(output)
 
-    except requests.RequestException as exc:
-
-        detail = ""
-
-        if getattr(exc, "response", None) is not None:
-            detail = exc.response.text[:400]
-
-        raise gr.Error(
-            f"Image generation failed: {detail or exc}"
-        ) from exc
-
     except Exception as exc:
+
+        logger.exception(
+            "Image generation failed."
+        )
 
         raise gr.Error(
             f"Image generation failed: {exc}"
-        ) from exc
-
-
-# ============================================================
-# VIDEO GENERATION — GOOGLE VEO
-# ============================================================
-
-def generate_video(prompt, seconds):
-
-    prompt = (prompt or "").strip()
-
-    if not prompt:
-        raise gr.Error("Please enter a video description.")
-
-    if len(prompt) > 1500:
-        raise gr.Error("Video prompt must be under 1,500 characters.")
-
-    if not client:
-        raise gr.Error(
-            "Video generation needs GEMINI_API_KEY."
-        )
-
-    try:
-
-        operation = client.models.generate_videos(
-            model=VIDEO_MODEL,
-            prompt=prompt,
-            config=types.GenerateVideosConfig(
-                number_of_videos=1,
-                duration_seconds=int(seconds),
-                aspect_ratio="16:9",
-            ),
-        )
-
-        deadline = time.time() + 900
-
-        while not operation.done:
-
-            if time.time() > deadline:
-                raise TimeoutError(
-                    "Video generation took too long."
-                )
-
-            time.sleep(10)
-
-            operation = client.operations.get(operation)
-
-        response = operation.response
-
-        if (
-            not response
-            or not response.generated_videos
-        ):
-            raise RuntimeError(
-                "No video was returned."
-            )
-
-        generated = (
-            response.generated_videos[0].video
-        )
-
-        out_dir = (
-            Path(tempfile.gettempdir())
-            / "alpha_generated"
-        )
-
-        out_dir.mkdir(exist_ok=True)
-
-        output = out_dir / (
-            f"alpha_video_{time.time_ns()}.mp4"
-        )
-
-        client.files.download(file=generated)
-        generated.save(str(output))
-
-        if (
-            not output.exists()
-            or output.stat().st_size == 0
-        ):
-            raise RuntimeError("Video file could not be saved.")
-
-        return str(output), str(output)
-
-    except Exception as exc:
-
-        logger.exception("Video generation failed")
-
-        raise gr.Error(
-            f"Video generation failed: {exc}. "
-            "Check your Veo model access and billing."
         ) from exc
 
 
@@ -856,8 +1536,9 @@ def generate_video(prompt, seconds):
 # ============================================================
 
 CUSTOM_CSS = """
+
 .gradio-container {
-    max-width: 1150px !important;
+    max-width: 1250px !important;
     margin: auto !important;
 }
 
@@ -869,8 +1550,12 @@ CUSTOM_CSS = """
 #alpha-subtitle {
     text-align: center;
     opacity: .75;
-    margin-top: 4px;
 }
+
+#chatbot {
+    border-radius: 14px;
+}
+
 """
 
 
@@ -878,101 +1563,103 @@ with gr.Blocks(
     title="Alpha AI — Think Beyond Limits"
 ) as demo:
 
+    # BrowserState stores the owner ID in browser storage.
+    # This allows the same browser to reopen its chats.
+
+    browser_owner = gr.BrowserState(
+        value="",
+        storage_key="alpha_browser_owner"
+    )
+
+    active_chat = gr.State(None)
+
     gr.Markdown(
         "# 🚀 Alpha AI",
         elem_id="alpha-title"
     )
 
     gr.Markdown(
-        "### Think Beyond Limits · Chat • Images • Videos",
+        "### Think Beyond Limits",
         elem_id="alpha-subtitle"
     )
 
     with gr.Tabs():
 
-        # CHAT
+        # ====================================================
+        # CHAT TAB
+        # ====================================================
 
         with gr.Tab("💬 Chat"):
 
-            chatbot = gr.Chatbot(
-                label="Alpha conversation",
-                height=520,
-                avatar_images=(None, None),
-            )
-
-            history_state = gr.State([])
-
             with gr.Row():
 
-                message_box = gr.Textbox(
-                    placeholder=(
-                        "Ask Alpha anything... "
-                        "Even one word or emoji is okay!"
-                    ),
-                    label="Message",
-                    lines=2,
-                    scale=8,
-                )
+                with gr.Column(scale=1):
 
-                image_upload = gr.Image(
-                    label="Attach image (optional)",
-                    type="filepath",
-                    sources=["upload"],
-                    height=100,
-                    scale=2,
-                )
+                    gr.Markdown(
+                        "### 💬 Your conversations"
+                    )
 
-            with gr.Row():
+                    chat_selector = gr.Dropdown(
+                        label="Chat history",
+                        choices=[],
+                        value=None
+                    )
 
-                send_btn = gr.Button(
-                    "🚀 Send",
-                    variant="primary"
-                )
+                    new_chat_btn = gr.Button(
+                        "➕ New Chat",
+                        variant="primary"
+                    )
 
-                clear_btn = gr.Button(
-                    "🧹 New chat"
-                )
+                    rename_box = gr.Textbox(
+                        label="New chat title",
+                        placeholder="Enter a title..."
+                    )
 
-            send_btn.click(
-                chat_submit,
-                inputs=[
-                    message_box,
-                    image_upload,
-                    history_state
-                ],
-                outputs=[
-                    chatbot,
-                    history_state,
-                    message_box,
-                    image_upload
-                ],
-            )
+                    rename_btn = gr.Button(
+                        "✏️ Rename Chat"
+                    )
 
-            message_box.submit(
-                chat_submit,
-                inputs=[
-                    message_box,
-                    image_upload,
-                    history_state
-                ],
-                outputs=[
-                    chatbot,
-                    history_state,
-                    message_box,
-                    image_upload
-                ],
-            )
+                    delete_btn = gr.Button(
+                        "🗑️ Delete Chat",
+                        variant="stop"
+                    )
 
-            clear_btn.click(
-                clear_chat,
-                outputs=[
-                    chatbot,
-                    history_state,
-                    image_upload
-                ],
-            )
+                with gr.Column(scale=3):
 
-        # IMAGE GENERATION
+                    chatbot = gr.Chatbot(
+                        label="Alpha conversation",
+                        height=540,
+                        type="messages",
+                        elem_id="chatbot"
+                    )
+
+                    with gr.Row():
+
+                        message_box = gr.Textbox(
+                            placeholder=(
+                                "Ask Alpha anything..."
+                            ),
+                            label="Message",
+                            lines=2,
+                            scale=8
+                        )
+
+                        image_upload = gr.Image(
+                            label="Attach image",
+                            type="filepath",
+                            sources=["upload"],
+                            height=100,
+                            scale=2
+                        )
+
+                    send_btn = gr.Button(
+                        "🚀 Send",
+                        variant="primary"
+                    )
+
+        # ====================================================
+        # IMAGE GENERATION TAB
+        # ====================================================
 
         with gr.Tab("🎨 Generate Image"):
 
@@ -981,22 +1668,23 @@ with gr.Blocks(
             )
 
             image_prompt = gr.Textbox(
-                label="Image prompt",
+                label="Image description",
                 placeholder=(
-                    "A futuristic city on Mars at sunset..."
+                    "A futuristic city on Mars..."
                 ),
-                lines=3,
+                lines=3
             )
 
             image_steps = gr.Slider(
-                4, 8,
+                minimum=4,
+                maximum=8,
                 value=4,
                 step=1,
                 label="Generation steps"
             )
 
             image_btn = gr.Button(
-                "✨ Generate image",
+                "✨ Generate Image",
                 variant="primary"
             )
 
@@ -1018,59 +1706,114 @@ with gr.Blocks(
                 outputs=[
                     generated_image,
                     image_file
-                ],
+                ]
             )
 
-        # VIDEO GENERATION
+    # ========================================================
+    # EVENT CONNECTIONS
+    # ========================================================
 
-        with gr.Tab("🎬 Generate Video"):
+    demo.load(
+        initialize_app,
+        inputs=[
+            browser_owner
+        ],
+        outputs=[
+            browser_owner,
+            chat_selector,
+            chatbot,
+            active_chat
+        ]
+    )
 
-            gr.Markdown(
-                "Create videos using Google Veo. "
-                "Generation may take several minutes."
-            )
+    new_chat_btn.click(
+        create_new_chat,
+        inputs=[
+            browser_owner
+        ],
+        outputs=[
+            chatbot,
+            active_chat,
+            chat_selector,
+            rename_box
+        ]
+    )
 
-            video_prompt = gr.Textbox(
-                label="Video prompt",
-                placeholder=(
-                    "A robot exploring a futuristic garden..."
-                ),
-                lines=3,
-            )
+    chat_selector.change(
+        select_chat,
+        inputs=[
+            browser_owner,
+            chat_selector
+        ],
+        outputs=[
+            chatbot,
+            active_chat
+        ]
+    )
 
-            video_seconds = gr.Radio(
-                choices=[4, 6, 8],
-                value=4,
-                label="Video duration (seconds)",
-            )
+    rename_btn.click(
+        rename_chat_action,
+        inputs=[
+            browser_owner,
+            active_chat,
+            rename_box
+        ],
+        outputs=[
+            chat_selector
+        ]
+    )
 
-            video_btn = gr.Button(
-                "🎥 Generate video",
-                variant="primary"
-            )
+    delete_btn.click(
+        delete_chat_action,
+        inputs=[
+            browser_owner,
+            active_chat
+        ],
+        outputs=[
+            chatbot,
+            active_chat,
+            chat_selector
+        ]
+    )
 
-            generated_video = gr.Video(
-                label="Generated video"
-            )
+    send_event = send_btn.click(
+        chat_submit,
+        inputs=[
+            message_box,
+            image_upload,
+            browser_owner,
+            active_chat
+        ],
+        outputs=[
+            chatbot,
+            message_box,
+            image_upload,
+            active_chat,
+            chat_selector
+        ],
+        concurrency_limit=1
+    )
 
-            video_file = gr.File(
-                label="Download video"
-            )
-
-            video_btn.click(
-                generate_video,
-                inputs=[
-                    video_prompt,
-                    video_seconds
-                ],
-                outputs=[
-                    generated_video,
-                    video_file
-                ],
-            )
+    message_box.submit(
+        chat_submit,
+        inputs=[
+            message_box,
+            image_upload,
+            browser_owner,
+            active_chat
+        ],
+        outputs=[
+            chatbot,
+            message_box,
+            image_upload,
+            active_chat,
+            chat_selector
+        ],
+        concurrency_limit=1
+    )
 
     gr.Markdown(
-        "🔐 API keys are stored in server environment variables."
+        "🔐 Alpha AI · Think Beyond Limits"
     )
 
 
@@ -1090,5 +1833,5 @@ if __name__ == "__main__":
             primary_hue="blue",
             secondary_hue="purple"
         ),
-        css=CUSTOM_CSS,
+        css=CUSTOM_CSS
     )
