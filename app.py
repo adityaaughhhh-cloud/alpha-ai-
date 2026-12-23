@@ -1433,7 +1433,6 @@ with gr.Blocks(
                     chatbot = gr.Chatbot(
                         label="Alpha conversation",
                         height=540,
-                        type="messages",
                         elem_id="chatbot"
                     )
 
