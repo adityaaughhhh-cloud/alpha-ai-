@@ -798,10 +798,6 @@ def create_magic_video(
 
     )
 
-    # Do not automatically repeat a video-creation POST.
-    # An uncertain network response could mean the job
-    # was already accepted by Magic Hour.
-
     response = requests.post(
 
         MAGIC_HOUR_BASE_URL + endpoint,
@@ -1528,9 +1524,6 @@ def chat_function(
 
         try:
 
-            # Default chat video settings:
-            # 5 seconds, text-to-video, 480p.
-
             project_id = create_magic_video(
 
                 prompt=message,
@@ -1566,9 +1559,6 @@ def chat_function(
                 "Alpha is waiting for your finished video..."
 
             )
-
-            # Poll the SAME project.
-            # Do not submit another video request.
 
             video_path = wait_for_magic_video(
 
@@ -1945,10 +1935,6 @@ with gr.Blocks(
 
         elem_id="alpha-subtitle"
 
-    )
-
-    gr.Markdown(
-        f"Alpha AI Version {APP_VERSION}"
     )
 
     with gr.Tabs():
