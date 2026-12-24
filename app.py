@@ -28,7 +28,6 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("alpha_ai")
 
 APP_NAME = "Alpha AI"
-APP_VERSION = "2.1"
 
 PORT = int(os.getenv("PORT", "10000"))
 
