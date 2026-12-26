@@ -929,8 +929,6 @@ button {
 
 with gr.Blocks(
     title="Alpha AI - Think Beyond Limits",
-    theme=gr.themes.Soft(),
-    css=CUSTOM_CSS,
 ) as demo:
 
     owner_state = gr.State(value=str(uuid.uuid4()))
@@ -946,7 +944,6 @@ with gr.Blocks(
                 label="Alpha Conversation",
                 height=520,
                 elem_id="chatbot",
-                type="messages",
             )
 
             message_box = gr.Textbox(
@@ -1190,4 +1187,6 @@ if __name__ == "__main__":
         server_name="0.0.0.0",
         server_port=PORT,
         show_error=True,
+        theme=gr.themes.Soft(),
+        css=CUSTOM_CSS,
     )
