@@ -33,25 +33,34 @@ logger = logging.getLogger("alpha_ai")
 APP_NAME = "Alpha AI"
 PORT = int(os.getenv("PORT", "10000"))
 
-MIN_OUTPUT_TOKENS = 500
-NORMAL_OUTPUT_TOKENS = 1076
-MAX_OUTPUT_TOKENS = 2098
+# Faster response limits
+MIN_OUTPUT_TOKENS = 160
+NORMAL_OUTPUT_TOKENS = 512
+MAX_OUTPUT_TOKENS = 1200
 
 MAX_GALLERY_IMAGES = 10
 IMAGE_DOWNLOAD_WORKERS = 6
 
 
 # ============================================================
-# GEMINI
+# GEMINI CONFIGURATION
 # ============================================================
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 
+# Main model for complex questions
 GEMINI_MODEL = os.getenv(
     "GEMINI_MODEL",
     "gemini-3.8-flash"
 )
 
+# Fast model for normal questions
+GEMINI_FAST_MODEL = os.getenv(
+    "GEMINI_FAST_MODEL",
+    "gemini-3.5-flash-lite"
+)
+
+# Final fallback model
 GEMINI_BACKUP_MODEL = os.getenv(
     "GEMINI_BACKUP_MODEL",
     "gemini-3.5-flash-lite"
@@ -440,13 +449,60 @@ def get_token_limit(message):
         "compare",
         "analyze",
         "analyse",
-        "research"
+        "research",
+        "explain fully",
+        "detailed explanation",
+        "complete guide",
+        "in depth"
     ]
 
     if any(word in text for word in complex_words):
         return MAX_OUTPUT_TOKENS
 
+    if len(text.split()) <= 5:
+        return MIN_OUTPUT_TOKENS
+
     return NORMAL_OUTPUT_TOKENS
+
+
+# ============================================================
+# COMPLEX QUESTION DETECTION
+# ============================================================
+
+COMPLEX_QUESTION_WORDS = [
+    "comprehensive",
+    "deeply",
+    "advanced",
+    "step by step",
+    "derive",
+    "proof",
+    "in detail",
+    "compare",
+    "analyze",
+    "analyse",
+    "research",
+    "explain fully",
+    "detailed explanation",
+    "complete guide",
+    "in depth",
+    "architecture",
+    "technical analysis",
+    "full explanation",
+    "long explanation"
+]
+
+
+def is_complex_question(message):
+
+    text = (message or "").lower()
+
+    return (
+        any(
+            word in text
+            for word in COMPLEX_QUESTION_WORDS
+        )
+        or len(text.split()) > 45
+    )
 
 
 # ============================================================
@@ -880,8 +936,6 @@ def classify_visual_request(message):
             "query": ""
         }
 
-    # AI image generation is handled only in its own tab.
-
     if EXPLICIT_AI_IMAGE_INTENT.search(text):
 
         return {
@@ -908,8 +962,6 @@ def classify_visual_request(message):
             "topic": topic
         }
 
-    # General questions receive automatic image search.
-
     return {
         "type": "photo",
         "query": image_search_query(text)
@@ -924,7 +976,7 @@ def should_make_visuals(message):
 
 
 # ============================================================
-# GEMINI CHAT
+# FAST GEMINI CHAT ENGINE
 # ============================================================
 
 def stream_chat_response(history, message):
@@ -991,34 +1043,28 @@ You are Alpha AI.
 
 Your tagline is THINK BEYOND LIMITS.
 
-RESPONSE LENGTH:
-- Use up to 500 tokens for simple questions.
-- Use approximately 1,076 tokens for normal questions.
-- Use up to 2,098 tokens for complex questions.
-- Do not add unnecessary information.
-
-ANSWER QUALITY:
-- Give accurate and useful answers.
+RESPONSE STYLE:
+- Answer directly.
 - Use simple English where possible.
-- Explain difficult ideas clearly.
-- Use headings and bullet points when appropriate.
-- Give examples when useful.
+- Avoid unnecessary introductions.
+- Keep simple answers short.
+- Explain difficult topics clearly.
+- Use headings and bullet points when useful.
+- Give examples when they help.
 - Never invent facts or sources.
 
-EDUCATIONAL ANSWERS:
+EDUCATION:
 - Explain scientific topics accurately.
 - Explain processes in logical order.
 - Include important terminology.
-- Explain diagrams and labels when relevant.
 - Distinguish scientific facts from theories.
 
-VISUAL ANSWERS:
-- The application may search for and display
-  relevant images after the text answer.
+VISUALS:
+- The application may search for relevant images
+  after the text answer.
 - Do not claim that you personally generated
   or displayed an image.
 - Do not invent image links.
-- Focus on explaining the actual topic.
 
 IDENTITY:
 You are Alpha AI, not another AI assistant.
@@ -1032,20 +1078,68 @@ or educational diagrams after your answer.
 Write the explanation naturally.
 """
 
-    config = types.GenerateContentConfig(
-        max_output_tokens=get_token_limit(message),
-        temperature=0.3,
-        system_instruction=instruction
-    )
+    # Choose the fastest suitable model first.
+    # Complex questions prioritize the main model.
 
-    for model in (
-        GEMINI_MODEL,
-        GEMINI_BACKUP_MODEL
-    ):
+    if is_complex_question(message):
+
+        model_order = [
+            GEMINI_MODEL,
+            GEMINI_FAST_MODEL,
+            GEMINI_BACKUP_MODEL
+        ]
+
+    else:
+
+        model_order = [
+            GEMINI_FAST_MODEL,
+            GEMINI_MODEL,
+            GEMINI_BACKUP_MODEL
+        ]
+
+    # Remove duplicate model names.
+
+    unique_models = []
+
+    for model in model_order:
+
+        if model and model not in unique_models:
+            unique_models.append(model)
+
+    token_limit = get_token_limit(message)
+
+    for model in unique_models:
 
         pieces = []
 
         try:
+
+            # Use low thinking for the fast model.
+            # Other models use their default configuration.
+
+            if model == GEMINI_FAST_MODEL:
+
+                config = types.GenerateContentConfig(
+                    max_output_tokens=token_limit,
+                    temperature=0.3,
+                    system_instruction=instruction,
+                    thinking_config=types.ThinkingConfig(
+                        thinking_level="LOW"
+                    )
+                )
+
+            else:
+
+                config = types.GenerateContentConfig(
+                    max_output_tokens=token_limit,
+                    temperature=0.3,
+                    system_instruction=instruction
+                )
+
+            logger.info(
+                "Trying Gemini model: %s",
+                model
+            )
 
             for chunk in gemini_client.models.generate_content_stream(
                 model=model,
@@ -1063,9 +1157,18 @@ Write the explanation naturally.
 
                     pieces.append(chunk_text)
 
+                    # Stream immediately instead of waiting
+                    # for the entire response.
+
                     yield "".join(pieces)
 
             if pieces:
+
+                logger.info(
+                    "Gemini response completed using %s",
+                    model
+                )
+
                 return
 
         except Exception as error:
@@ -1076,25 +1179,19 @@ Write the explanation naturally.
                 type(error).__name__
             )
 
+            # Do not restart generation after partial output.
+
             if pieces:
 
                 yield "".join(pieces)
                 return
 
-            if model == GEMINI_BACKUP_MODEL:
+            continue
 
-                logger.exception(
-                    "Gemini backup model failed"
-                )
-
-                yield (
-                    "Alpha AI could not generate a response. "
-                    "Please try again later."
-                )
-
-                return
-
-    yield "No response received."
+    yield (
+        "Alpha AI could not generate a response. "
+        "Please try again later."
+    )
 
 
 # ============================================================
@@ -1195,9 +1292,6 @@ def search_images(
             MAX_GALLERY_IMAGES
         )
 
-        # Request more results so relevance ranking
-        # has a larger selection to work with.
-
         response = requests.get(
             OPENVERSE_API,
             params={
@@ -1264,8 +1358,6 @@ def search_images(
             key=lambda item: item["score"],
             reverse=True
         )
-
-        # Avoid returning duplicate image URLs.
 
         unique = []
         seen_urls = set()
@@ -1338,10 +1430,6 @@ def search_educational_diagram(topic):
         words = set(
             (title + " " + description).split()
         )
-
-        # Prioritize educational-looking results,
-        # but do not discard every result that
-        # lacks the word "diagram" in its title.
 
         if words.intersection(diagram_terms):
             item["score"] += 0.3
@@ -1721,8 +1809,6 @@ def build_inline_answer(message, answer):
             "No image-search query was available."
         )
 
-    # Search for educational diagrams.
-
     if visual_type == "diagram":
 
         results = search_educational_diagram(
@@ -1730,8 +1816,6 @@ def build_inline_answer(message, answer):
         )
 
         visual_label = "educational diagrams"
-
-    # Search for ordinary photographs.
 
     else:
 
@@ -1749,8 +1833,6 @@ def build_inline_answer(message, answer):
             [],
             "Text answer ready. No relevant images were found."
         )
-
-    # Download up to 10 images concurrently.
 
     gallery_items = download_multiple_images(
         results
@@ -2372,12 +2454,12 @@ def chat_function(
         "",
         conversation_id,
         [],
-        "Alpha is thinking..."
+        "Alpha Fast Engine is starting..."
     )
 
     answer = ""
 
-    # Stream the text answer first.
+    # Generate the text answer first.
 
     for partial_answer in stream_chat_response(
         previous_messages,
@@ -2414,7 +2496,7 @@ def chat_function(
         answer
     )
 
-    # Image searching happens after text generation.
+    # Image search happens after text generation.
     # It never starts video generation.
 
     if should_make_visuals(message):
@@ -2646,8 +2728,6 @@ with gr.Blocks(
                 clear_button = gr.Button(
                     "New Chat"
                 )
-
-            # MULTIPLE IMAGE GALLERY
 
             visual_gallery = gr.Gallery(
                 label="Images found by Alpha",
@@ -3025,9 +3105,11 @@ with gr.Blocks(
 Alpha AI supports:
 
 - General AI conversations
-- Learning and education
-- Mathematics and science
+- Fast-response model routing
+- Low-thinking fast model configuration
 - Adaptive response lengths
+- Streaming text responses
+- Mathematics and science
 - Automatic visual selection
 - Automatic multiple-image search
 - Up to 10 image results per search
