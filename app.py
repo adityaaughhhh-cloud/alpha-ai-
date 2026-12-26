@@ -33,10 +33,10 @@ logger = logging.getLogger("alpha_ai")
 APP_NAME = "Alpha AI"
 PORT = int(os.getenv("PORT", "10000"))
 
-# Faster response limits
-MIN_OUTPUT_TOKENS = 160
-NORMAL_OUTPUT_TOKENS = 512
-MAX_OUTPUT_TOKENS = 1200
+# ADAPTIVE HIGH OUTPUT TOKEN LIMITS
+MIN_OUTPUT_TOKENS = 500
+NORMAL_OUTPUT_TOKENS = 2096
+MAX_OUTPUT_TOKENS = 4096
 
 MAX_GALLERY_IMAGES = 10
 IMAGE_DOWNLOAD_WORKERS = 6
@@ -48,19 +48,16 @@ IMAGE_DOWNLOAD_WORKERS = 6
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 
-# Main model for complex questions
 GEMINI_MODEL = os.getenv(
     "GEMINI_MODEL",
     "gemini-3.8-flash"
 )
 
-# Fast model for normal questions
 GEMINI_FAST_MODEL = os.getenv(
     "GEMINI_FAST_MODEL",
     "gemini-3.5-flash-lite"
 )
 
-# Final fallback model
 GEMINI_BACKUP_MODEL = os.getenv(
     "GEMINI_BACKUP_MODEL",
     "gemini-3.5-flash-lite"
@@ -120,7 +117,7 @@ DATABASE_PATH = os.getenv(
 
 
 # ============================================================
-# OPENVERSE IMAGE SEARCH
+# OPENVERSE
 # ============================================================
 
 OPENVERSE_API = "https://api.openverse.org/v1/images/"
@@ -153,7 +150,7 @@ Path(DATABASE_PATH).parent.mkdir(
 
 
 # ============================================================
-# API CLIENT
+# GEMINI CLIENT
 # ============================================================
 
 gemini_client = (
@@ -418,14 +415,56 @@ def calculate_expression(expression):
 
 
 # ============================================================
-# RESPONSE TOKEN MANAGEMENT
+# ADAPTIVE RESPONSE TOKEN MANAGEMENT
 # ============================================================
+
+SHORT_REQUEST_WORDS = [
+    "briefly",
+    "short answer",
+    "in one line",
+    "one sentence",
+    "quick answer",
+    "summarize briefly",
+    "keep it short",
+    "very short"
+]
+
+LONG_REQUEST_WORDS = [
+    "comprehensive",
+    "deeply",
+    "advanced",
+    "step by step",
+    "derive",
+    "proof",
+    "in detail",
+    "compare in detail",
+    "analyze",
+    "analyse",
+    "research",
+    "explain fully",
+    "detailed explanation",
+    "detailed answer",
+    "complete guide",
+    "in depth",
+    "full explanation",
+    "long explanation",
+    "technical analysis",
+    "everything about",
+    "explain everything",
+    "full code",
+    "write full code",
+    "complete code",
+    "complete application",
+    "full application",
+    "entire code"
+]
+
 
 def get_token_limit(message):
 
     text = (message or "").lower().strip()
 
-    short_messages = [
+    greetings = [
         "hi",
         "hello",
         "hey",
@@ -435,32 +474,23 @@ def get_token_limit(message):
         "good night"
     ]
 
-    if text in short_messages:
+    if text in greetings:
         return MIN_OUTPUT_TOKENS
 
-    complex_words = [
-        "comprehensive",
-        "deeply",
-        "advanced",
-        "step by step",
-        "derive",
-        "proof",
-        "in detail",
-        "compare",
-        "analyze",
-        "analyse",
-        "research",
-        "explain fully",
-        "detailed explanation",
-        "complete guide",
-        "in depth"
-    ]
+    if any(
+        word in text
+        for word in SHORT_REQUEST_WORDS
+    ):
+        return MIN_OUTPUT_TOKENS
 
-    if any(word in text for word in complex_words):
+    if any(
+        word in text
+        for word in LONG_REQUEST_WORDS
+    ):
         return MAX_OUTPUT_TOKENS
 
-    if len(text.split()) <= 5:
-        return MIN_OUTPUT_TOKENS
+    if len(text.split()) > 45:
+        return MAX_OUTPUT_TOKENS
 
     return NORMAL_OUTPUT_TOKENS
 
@@ -469,27 +499,7 @@ def get_token_limit(message):
 # COMPLEX QUESTION DETECTION
 # ============================================================
 
-COMPLEX_QUESTION_WORDS = [
-    "comprehensive",
-    "deeply",
-    "advanced",
-    "step by step",
-    "derive",
-    "proof",
-    "in detail",
-    "compare",
-    "analyze",
-    "analyse",
-    "research",
-    "explain fully",
-    "detailed explanation",
-    "complete guide",
-    "in depth",
-    "architecture",
-    "technical analysis",
-    "full explanation",
-    "long explanation"
-]
+COMPLEX_QUESTION_WORDS = LONG_REQUEST_WORDS
 
 
 def is_complex_question(message):
@@ -976,7 +986,8 @@ def should_make_visuals(message):
 
 
 # ============================================================
-# FAST GEMINI CHAT ENGINE
+# GEMINI CHAT ENGINE
+# HIGH TOKEN + EMOJI SUPPORT
 # ============================================================
 
 def stream_chat_response(history, message):
@@ -1039,34 +1050,111 @@ def stream_chat_response(history, message):
     visual_request = should_make_visuals(message)
 
     instruction = """
-You are Alpha AI.
+You are Alpha AI, an advanced and helpful AI assistant.
 
 Your tagline is THINK BEYOND LIMITS.
 
-RESPONSE STYLE:
-- Answer directly.
-- Use simple English where possible.
-- Avoid unnecessary introductions.
-- Keep simple answers short.
-- Explain difficult topics clearly.
-- Use headings and bullet points when useful.
-- Give examples when they help.
-- Never invent facts or sources.
+================================================
+ANSWER QUALITY
+================================================
 
-EDUCATION:
+- Give detailed, informative and useful answers.
+- Do not unnecessarily shorten explanations.
+- Explain important concepts clearly.
+- Use headings and subheadings when appropriate.
+- Include examples when they improve understanding.
+- Explain technical topics step by step.
+- For educational questions, provide thorough explanations.
+- For science questions, explain the underlying principles.
+- For coding questions, provide complete code when requested.
+- Avoid repeating the same information.
+- Keep simple questions reasonably concise.
+- Follow the user's requested answer length.
+
+================================================
+RESPONSE LENGTH
+================================================
+
+- Normal questions: provide a useful, detailed answer.
+- Detailed questions: provide a comprehensive explanation.
+- Requests for long answers: use the available output-token budget.
+- Never deliberately give an incomplete answer just to be short.
+- Do not add unnecessary paragraphs just to make an answer longer.
+
+================================================
+UNIVERSAL EMOJI SUPPORT
+================================================
+
+Use Unicode emojis naturally in your answers.
+
+Examples:
+
+General:
+😀 😃 😎 🤔 💡 🎯
+
+Science:
+🔬 🧪 🧬 🧠 ⚛️
+
+Space:
+🚀 🌍 🌕 🪐 ☀️ 🌌
+
+Technology:
+💻 🤖 📱 ⚙️ 🔋
+
+Nature:
+🌳 🌱 🌊 🐅 🦋
+
+Education:
+📚 ✏️ 🎓 📝
+
+Business:
+💼 📈 📊 💰
+
+Flags:
+🇮🇳 🇳🇴 🇺🇸 🇬🇧 🇯🇵 🇦🇷 🇫🇷
+
+Rules:
+- Use relevant emojis naturally.
+- Do not put emojis in every sentence.
+- Use country flag emojis when discussing countries.
+- Use science emojis when discussing scientific topics.
+- Use suitable emojis in headings and lists when helpful.
+- Support the full range of standard Unicode emojis.
+- Do not replace important technical information with emojis.
+- Never invent an emoji or a country flag.
+
+================================================
+EDUCATION
+================================================
+
 - Explain scientific topics accurately.
 - Explain processes in logical order.
 - Include important terminology.
 - Distinguish scientific facts from theories.
+- Use equations and examples where useful.
 
-VISUALS:
+================================================
+CODING
+================================================
+
+- When complete code is requested, provide complete code.
+- Avoid leaving out important functions.
+- Explain important configuration requirements.
+- Do not pretend that code has been tested or deployed.
+
+================================================
+VISUALS
+================================================
+
 - The application may search for relevant images
   after the text answer.
-- Do not claim that you personally generated
-  or displayed an image.
+- Do not claim that you personally generated or displayed an image.
 - Do not invent image links.
 
-IDENTITY:
+================================================
+IDENTITY
+================================================
+
 You are Alpha AI, not another AI assistant.
 """
 
@@ -1075,11 +1163,11 @@ You are Alpha AI, not another AI assistant.
         instruction += """
 This question may receive relevant photographs
 or educational diagrams after your answer.
+
 Write the explanation naturally.
 """
 
-    # Choose the fastest suitable model first.
-    # Complex questions prioritize the main model.
+    # MODEL ROUTING
 
     if is_complex_question(message):
 
@@ -1097,8 +1185,6 @@ Write the explanation naturally.
             GEMINI_BACKUP_MODEL
         ]
 
-    # Remove duplicate model names.
-
     unique_models = []
 
     for model in model_order:
@@ -1113,9 +1199,6 @@ Write the explanation naturally.
         pieces = []
 
         try:
-
-            # Use low thinking for the fast model.
-            # Other models use their default configuration.
 
             if model == GEMINI_FAST_MODEL:
 
@@ -1137,8 +1220,9 @@ Write the explanation naturally.
                 )
 
             logger.info(
-                "Trying Gemini model: %s",
-                model
+                "Trying Gemini model: %s | Token limit: %s",
+                model,
+                token_limit
             )
 
             for chunk in gemini_client.models.generate_content_stream(
@@ -1156,9 +1240,6 @@ Write the explanation naturally.
                 if chunk_text:
 
                     pieces.append(chunk_text)
-
-                    # Stream immediately instead of waiting
-                    # for the entire response.
 
                     yield "".join(pieces)
 
@@ -1178,8 +1259,6 @@ Write the explanation naturally.
                 model,
                 type(error).__name__
             )
-
-            # Do not restart generation after partial output.
 
             if pieces:
 
@@ -2459,7 +2538,7 @@ def chat_function(
 
     answer = ""
 
-    # Generate the text answer first.
+    # TEXT RESPONSE FIRST
 
     for partial_answer in stream_chat_response(
         previous_messages,
@@ -2496,8 +2575,8 @@ def chat_function(
         answer
     )
 
-    # Image search happens after text generation.
-    # It never starts video generation.
+    # IMAGE SEARCH ONLY AFTER TEXT ANSWER.
+    # NORMAL CHAT NEVER STARTS VIDEO GENERATION.
 
     if should_make_visuals(message):
 
@@ -2635,12 +2714,19 @@ def remove_chat(
 
 # ============================================================
 # CUSTOM CSS
+# EMOJI FONT SUPPORT
 # ============================================================
 
 CUSTOM_CSS = """
 .gradio-container {
     max-width: 1250px !important;
     margin: auto !important;
+    font-family:
+        "Noto Color Emoji",
+        "Apple Color Emoji",
+        "Segoe UI Emoji",
+        "Android Emoji",
+        sans-serif;
 }
 
 #alpha-title {
@@ -2657,6 +2743,15 @@ CUSTOM_CSS = """
 
 #chatbot {
     border-radius: 16px;
+}
+
+#chatbot,
+#chatbot * {
+    font-family:
+        "Noto Color Emoji",
+        "Apple Color Emoji",
+        "Segoe UI Emoji",
+        sans-serif;
 }
 
 button {
@@ -2688,12 +2783,12 @@ with gr.Blocks(
     )
 
     gr.Markdown(
-        "# ALPHA AI",
+        "# 🚀 ALPHA AI",
         elem_id="alpha-title"
     )
 
     gr.Markdown(
-        "### THINK BEYOND LIMITS",
+        "### 🌍 THINK BEYOND LIMITS",
         elem_id="alpha-subtitle"
     )
 
@@ -2703,7 +2798,7 @@ with gr.Blocks(
         # AI CHAT
         # ====================================================
 
-        with gr.Tab("AI Chat"):
+        with gr.Tab("💬 AI Chat"):
 
             chatbot = gr.Chatbot(
                 label="Alpha Conversation",
@@ -2714,23 +2809,23 @@ with gr.Blocks(
 
             message_box = gr.Textbox(
                 label="Message Alpha AI",
-                placeholder="Ask Alpha anything...",
+                placeholder="Ask Alpha anything... 🚀",
                 lines=2
             )
 
             with gr.Row():
 
                 send_button = gr.Button(
-                    "Send",
+                    "🚀 Send",
                     variant="primary"
                 )
 
                 clear_button = gr.Button(
-                    "New Chat"
+                    "➕ New Chat"
                 )
 
             visual_gallery = gr.Gallery(
-                label="Images found by Alpha",
+                label="🌍 Images found by Alpha",
                 columns=2,
                 height="auto",
                 object_fit="contain",
@@ -2748,13 +2843,13 @@ with gr.Blocks(
             with gr.Row():
 
                 conversation_dropdown = gr.Dropdown(
-                    label="Chat History",
+                    label="📚 Chat History",
                     choices=[],
                     interactive=True
                 )
 
                 refresh_button = gr.Button(
-                    "Refresh History"
+                    "🔄 Refresh History"
                 )
 
             with gr.Row():
@@ -2764,11 +2859,11 @@ with gr.Blocks(
                 )
 
                 rename_button = gr.Button(
-                    "Rename Chat"
+                    "✏️ Rename Chat"
                 )
 
                 delete_button = gr.Button(
-                    "Delete Chat",
+                    "🗑️ Delete Chat",
                     variant="stop"
                 )
 
@@ -2861,10 +2956,10 @@ with gr.Blocks(
         # AI IMAGE GENERATOR
         # ====================================================
 
-        with gr.Tab("AI Image Generator"):
+        with gr.Tab("🎨 AI Image Generator"):
 
             gr.Markdown(
-                "## Create Images with Alpha AI"
+                "## 🎨 Create Images with Alpha AI"
             )
 
             image_prompt = gr.Textbox(
@@ -2874,7 +2969,7 @@ with gr.Blocks(
             )
 
             image_button = gr.Button(
-                "Generate Image",
+                "✨ Generate Image",
                 variant="primary"
             )
 
@@ -2914,10 +3009,10 @@ with gr.Blocks(
         # AI VIDEO GENERATOR
         # ====================================================
 
-        with gr.Tab("AI Video Generator"):
+        with gr.Tab("🎬 AI Video Generator"):
 
             gr.Markdown(
-                "## Magic Hour Video Generation"
+                "## 🎬 Magic Hour Video Generation"
             )
 
             gr.Markdown(
@@ -2964,11 +3059,11 @@ with gr.Blocks(
             with gr.Row():
 
                 estimate_button = gr.Button(
-                    "Estimate Credits"
+                    "💳 Estimate Credits"
                 )
 
                 account_button = gr.Button(
-                    "Check Magic Hour Account"
+                    "👤 Check Magic Hour Account"
                 )
 
             estimate_output = gr.Textbox(
@@ -2982,7 +3077,7 @@ with gr.Blocks(
             )
 
             generate_video_button = gr.Button(
-                "Generate Video",
+                "🎬 Generate Video",
                 variant="primary"
             )
 
@@ -3045,10 +3140,10 @@ with gr.Blocks(
         # RECOVER VIDEO
         # ====================================================
 
-        with gr.Tab("Recover Video"):
+        with gr.Tab("♻️ Recover Video"):
 
             gr.Markdown(
-                "## Recover an Existing Video\n\n"
+                "## ♻️ Recover an Existing Video\n\n"
                 "Enter the original Magic Hour Project ID. "
                 "This checks the existing project and does not "
                 "create another video."
@@ -3060,7 +3155,7 @@ with gr.Blocks(
             )
 
             recover_button = gr.Button(
-                "Check and Recover Video",
+                "🔄 Check and Recover Video",
                 variant="primary"
             )
 
@@ -3094,43 +3189,66 @@ with gr.Blocks(
         # ABOUT ALPHA
         # ====================================================
 
-        with gr.Tab("About Alpha"):
+        with gr.Tab("ℹ️ About Alpha"):
 
             gr.Markdown(
                 """
-# About Alpha AI
+# 🚀 About Alpha AI
 
 **Alpha AI — THINK BEYOND LIMITS**
 
 Alpha AI supports:
 
+### 🧠 Artificial Intelligence
 - General AI conversations
 - Fast-response model routing
 - Low-thinking fast model configuration
 - Adaptive response lengths
+- 500 minimum output-token allowance
+- 2,096 normal output-token allowance
+- 4,096 maximum output-token allowance
 - Streaming text responses
+- Longer detailed explanations
+- Universal Unicode emoji support
+- Country flag emoji support
+
+### 📚 Education
 - Mathematics and science
+- Detailed explanations
+- Step-by-step answers
+- Educational diagrams
+- Biology photographs and diagrams
+
+### 🌍 Visual Search
 - Automatic visual selection
 - Automatic multiple-image search
 - Up to 10 image results per search
 - Image relevance ranking
-- Biology photographs and educational diagrams
 - Historical and geographical photographs
 - Space and astronomy photographs
 - Animal and wildlife photographs
 - Technology and vehicle photographs
 - Relevant openly licensed photographs
-- Educational diagram search
-- Multiple-image gallery
 - Creator and licence attribution
+- Multiple-image gallery
+
+### 🎨 Image Generation
 - Cloudflare FLUX image generation
+
+### 🎬 Video Generation
 - Magic Hour text-to-video generation
 - Magic Hour image-to-video generation
 - Video project recovery
 - Video credit estimation
 - Magic Hour account checking
 - MP4 downloads
+
+### 💬 Chat History
 - Persistent SQLite conversation history
+- Create conversations
+- Restore previous conversations
+- Rename conversations
+- Delete conversations
 
 Mathematics, physics and chemistry study questions
 remain text-only.
@@ -3149,6 +3267,8 @@ AI images or videos.
 
 Openverse images retain their creator and licence
 information.
+
+**THINK BEYOND LIMITS. 🌌**
                 """
             )
 
