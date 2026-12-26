@@ -1,4 +1,4 @@
-gradio>=6.32.0
+gradio>=6.0.0
 requests
 Pillow
-google-genai
+google-genai>=1.51.0
