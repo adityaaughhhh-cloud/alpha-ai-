@@ -33,7 +33,6 @@ logger = logging.getLogger("alpha_ai")
 APP_NAME = "Alpha AI"
 PORT = int(os.getenv("PORT", "10000"))
 
-# ADAPTIVE HIGH OUTPUT TOKEN LIMITS
 MIN_OUTPUT_TOKENS = 500
 NORMAL_OUTPUT_TOKENS = 2096
 MAX_OUTPUT_TOKENS = 4096
@@ -740,8 +739,13 @@ VISUAL_TOPICS = {
     "shark": ("photo", "Shark underwater wildlife photograph"),
     "dog": ("photo", "Dog animal photograph"),
     "cat": ("photo", "Cat animal photograph"),
-    "plant": ("photo", "Plants botanical photography"),
-    "plants": ("photo", "Plants botanical photography"),
+
+    # These queries are intentionally broad.
+    # The multi-query search function expands them.
+
+    "plant": ("photo", "plant"),
+    "plants": ("photo", "plants"),
+
     "flower": ("photo", "Flower botanical photograph"),
     "flowers": ("photo", "Flowers botanical photography"),
 
@@ -955,9 +959,12 @@ def classify_visual_request(message):
 
     if SEARCH_IMAGE_INTENT.search(text):
 
+        topic, details = detect_visual_topic(text)
+
         return {
             "type": "photo",
-            "query": image_search_query(text)
+            "query": image_search_query(text),
+            "topic": topic or image_search_query(text)
         }
 
     topic, details = detect_visual_topic(text)
@@ -974,7 +981,8 @@ def classify_visual_request(message):
 
     return {
         "type": "photo",
-        "query": image_search_query(text)
+        "query": image_search_query(text),
+        "topic": image_search_query(text)
     }
 
 
@@ -986,295 +994,526 @@ def should_make_visuals(message):
 
 
 # ============================================================
-# GEMINI CHAT ENGINE
-# HIGH TOKEN + EMOJI SUPPORT
+# NEW FEATURE 1:
+# SMART MULTI-QUERY SEARCH
 # ============================================================
 
-def stream_chat_response(history, message):
+BROAD_VISUAL_QUERIES = {
 
-    if not gemini_client:
+    "plant": [
+        "plants botanical photography",
+        "trees and shrubs nature photography",
+        "herbs and grasses plants",
+        "ferns and mosses plants",
+        "flowering plants botanical photography",
+        "houseplants indoor plants",
+        "succulent plants cactus",
+        "aquatic plants underwater",
+        "tropical plants rainforest",
+        "medicinal plants botanical photography"
+    ],
 
-        yield "Gemini API key is not configured."
-        return
+    "plants": [
+        "plants botanical photography",
+        "trees and shrubs nature photography",
+        "herbs and grasses plants",
+        "ferns and mosses plants",
+        "flowering plants botanical photography",
+        "houseplants indoor plants",
+        "succulent plants cactus",
+        "aquatic plants underwater",
+        "tropical plants rainforest",
+        "medicinal plants botanical photography"
+    ],
 
-    calculator_result = calculate_expression(
-        message.strip()
+    "animal": [
+        "wild mammals wildlife photography",
+        "birds wildlife photography",
+        "reptiles wildlife photography",
+        "amphibians nature photography",
+        "marine animals underwater photography",
+        "insects macro photography",
+        "wildlife animals in nature"
+    ],
+
+    "animals": [
+        "wild mammals wildlife photography",
+        "birds wildlife photography",
+        "reptiles wildlife photography",
+        "amphibians nature photography",
+        "marine animals underwater photography",
+        "insects macro photography",
+        "wildlife animals in nature"
+    ],
+
+    "wildlife": [
+        "wild mammals wildlife photography",
+        "birds wildlife photography",
+        "reptiles wildlife photography",
+        "marine wildlife photography",
+        "insects wildlife photography",
+        "wildlife in natural habitats"
+    ],
+
+    "forest": [
+        "tropical rainforest photography",
+        "temperate forest photography",
+        "coniferous forest photography",
+        "boreal forest photography",
+        "woodland nature photography",
+        "forest canopy photography"
+    ],
+
+    "ocean": [
+        "ocean underwater photography",
+        "coral reefs marine life",
+        "deep sea animals",
+        "ocean waves coastline",
+        "underwater plants and animals",
+        "marine ecosystems"
+    ],
+
+    "bird": [
+        "wild birds photography",
+        "birds of prey photography",
+        "water birds photography",
+        "tropical birds photography",
+        "songbirds nature photography"
+    ],
+
+    "birds": [
+        "wild birds photography",
+        "birds of prey photography",
+        "water birds photography",
+        "tropical birds photography",
+        "songbirds nature photography"
+    ]
+}
+
+
+def build_multi_search_queries(query, topic=None, visual_type="photo"):
+
+    normalized_topic = normalize_text(
+        topic or query
     )
 
-    if calculator_result is not None:
+    queries = []
 
-        yield f"**Answer:** {calculator_result}"
-        return
+    # First: use predefined broad-category queries.
 
-    contents = []
+    if normalized_topic in BROAD_VISUAL_QUERIES:
 
-    for item in history[-6:]:
+        queries.extend(
+            BROAD_VISUAL_QUERIES[normalized_topic]
+        )
 
-        role = item.get("role")
-        content = item.get("content", "")
+    # Second: add the detected topic's normal query.
 
-        if not isinstance(content, str):
+    if query:
+
+        queries.append(query)
+
+    # Third: add a topic-focused query.
+
+    if normalized_topic:
+
+        queries.append(
+            normalized_topic + " photography"
+        )
+
+    # Fourth: add diagram-specific query variations.
+
+    if visual_type == "diagram":
+
+        queries.extend([
+            normalized_topic + " labelled diagram",
+            normalized_topic + " labeled educational illustration",
+            normalized_topic + " scientific structure diagram"
+        ])
+
+    # Remove duplicate queries.
+
+    unique = []
+    seen = set()
+
+    for item in queries:
+
+        item = item.strip()
+
+        key = normalize_text(item)
+
+        if not key or key in seen:
             continue
 
-        if role == "user":
+        seen.add(key)
+        unique.append(item)
 
-            contents.append(
-                types.Content(
-                    role="user",
-                    parts=[
-                        types.Part(text=content)
-                    ]
-                )
-            )
+    return unique[:10]
 
-        elif role == "assistant":
 
-            contents.append(
-                types.Content(
-                    role="model",
-                    parts=[
-                        types.Part(text=content)
-                    ]
-                )
-            )
+# ============================================================
+# NEW FEATURE 2:
+# SEMANTIC IMAGE RELEVANCE
+# ============================================================
 
-    contents.append(
-        types.Content(
-            role="user",
-            parts=[
-                types.Part(text=message)
-            ]
-        )
+TOPIC_SYNONYMS = {
+
+    "plant": [
+        "plants",
+        "vegetation",
+        "flora",
+        "botanical",
+        "tree",
+        "trees",
+        "shrub",
+        "shrubs",
+        "herb",
+        "herbs",
+        "grass",
+        "grasses",
+        "fern",
+        "ferns",
+        "moss",
+        "mosses",
+        "succulent",
+        "cactus",
+        "flower",
+        "flowers",
+        "leaves",
+        "leaf"
+    ],
+
+    "plants": [
+        "plant",
+        "vegetation",
+        "flora",
+        "botanical",
+        "tree",
+        "trees",
+        "shrub",
+        "shrubs",
+        "herb",
+        "herbs",
+        "grass",
+        "grasses",
+        "fern",
+        "ferns",
+        "moss",
+        "succulent",
+        "cactus",
+        "flower",
+        "flowers"
+    ],
+
+    "animal": [
+        "animals",
+        "wildlife",
+        "fauna",
+        "mammal",
+        "mammals",
+        "bird",
+        "birds",
+        "reptile",
+        "reptiles",
+        "amphibian",
+        "fish",
+        "insect",
+        "insects",
+        "marine life"
+    ],
+
+    "animals": [
+        "animal",
+        "wildlife",
+        "fauna",
+        "mammals",
+        "birds",
+        "reptiles",
+        "amphibians",
+        "fish",
+        "insects",
+        "marine life"
+    ],
+
+    "heart": [
+        "human heart",
+        "cardiac",
+        "cardiovascular",
+        "atria",
+        "ventricles",
+        "aorta",
+        "valves",
+        "blood circulation"
+    ],
+
+    "human heart": [
+        "heart",
+        "cardiac",
+        "cardiovascular",
+        "atria",
+        "ventricles",
+        "aorta",
+        "valves",
+        "blood circulation"
+    ],
+
+    "brain": [
+        "human brain",
+        "cerebrum",
+        "cerebellum",
+        "brainstem",
+        "neuron",
+        "nervous system",
+        "anatomy"
+    ],
+
+    "lungs": [
+        "human lungs",
+        "respiratory system",
+        "bronchi",
+        "bronchioles",
+        "alveoli",
+        "trachea",
+        "pulmonary"
+    ],
+
+    "photosynthesis": [
+        "chloroplast",
+        "chlorophyll",
+        "light reaction",
+        "calvin cycle",
+        "carbon dioxide",
+        "glucose",
+        "plant biology"
+    ],
+
+    "water cycle": [
+        "hydrological cycle",
+        "evaporation",
+        "condensation",
+        "precipitation",
+        "collection",
+        "water circulation"
+    ],
+
+    "dna": [
+        "double helix",
+        "deoxyribonucleic acid",
+        "nucleotide",
+        "genetics",
+        "chromosome",
+        "base pairs"
+    ],
+
+    "solar system": [
+        "planets",
+        "sun",
+        "mercury",
+        "venus",
+        "earth",
+        "mars",
+        "jupiter",
+        "saturn",
+        "uranus",
+        "neptune",
+        "astronomy"
+    ]
+}
+
+
+def get_topic_terms(topic):
+
+    normalized = normalize_text(topic)
+
+    terms = {normalized}
+
+    terms.update(
+        normalized.split()
     )
 
-    visual_request = should_make_visuals(message)
+    for key, synonyms in TOPIC_SYNONYMS.items():
 
-    instruction = """
-You are Alpha AI, an advanced and helpful AI assistant.
+        if normalized == key:
 
-Your tagline is THINK BEYOND LIMITS.
+            terms.update(synonyms)
 
-================================================
-ANSWER QUALITY
-================================================
+    # Handle singular/plural variations.
 
-- Give detailed, informative and useful answers.
-- Do not unnecessarily shorten explanations.
-- Explain important concepts clearly.
-- Use headings and subheadings when appropriate.
-- Include examples when they improve understanding.
-- Explain technical topics step by step.
-- For educational questions, provide thorough explanations.
-- For science questions, explain the underlying principles.
-- For coding questions, provide complete code when requested.
-- Avoid repeating the same information.
-- Keep simple questions reasonably concise.
-- Follow the user's requested answer length.
+    if normalized.endswith("s") and len(normalized) > 3:
 
-================================================
-RESPONSE LENGTH
-================================================
-
-- Normal questions: provide a useful, detailed answer.
-- Detailed questions: provide a comprehensive explanation.
-- Requests for long answers: use the available output-token budget.
-- Never deliberately give an incomplete answer just to be short.
-- Do not add unnecessary paragraphs just to make an answer longer.
-
-================================================
-UNIVERSAL EMOJI SUPPORT
-================================================
-
-Use Unicode emojis naturally in your answers.
-
-Examples:
-
-General:
-😀 😃 😎 🤔 💡 🎯
-
-Science:
-🔬 🧪 🧬 🧠 ⚛️
-
-Space:
-🚀 🌍 🌕 🪐 ☀️ 🌌
-
-Technology:
-💻 🤖 📱 ⚙️ 🔋
-
-Nature:
-🌳 🌱 🌊 🐅 🦋
-
-Education:
-📚 ✏️ 🎓 📝
-
-Business:
-💼 📈 📊 💰
-
-Flags:
-🇮🇳 🇳🇴 🇺🇸 🇬🇧 🇯🇵 🇦🇷 🇫🇷
-
-Rules:
-- Use relevant emojis naturally.
-- Do not put emojis in every sentence.
-- Use country flag emojis when discussing countries.
-- Use science emojis when discussing scientific topics.
-- Use suitable emojis in headings and lists when helpful.
-- Support the full range of standard Unicode emojis.
-- Do not replace important technical information with emojis.
-- Never invent an emoji or a country flag.
-
-================================================
-EDUCATION
-================================================
-
-- Explain scientific topics accurately.
-- Explain processes in logical order.
-- Include important terminology.
-- Distinguish scientific facts from theories.
-- Use equations and examples where useful.
-
-================================================
-CODING
-================================================
-
-- When complete code is requested, provide complete code.
-- Avoid leaving out important functions.
-- Explain important configuration requirements.
-- Do not pretend that code has been tested or deployed.
-
-================================================
-VISUALS
-================================================
-
-- The application may search for relevant images
-  after the text answer.
-- Do not claim that you personally generated or displayed an image.
-- Do not invent image links.
-
-================================================
-IDENTITY
-================================================
-
-You are Alpha AI, not another AI assistant.
-"""
-
-    if visual_request:
-
-        instruction += """
-This question may receive relevant photographs
-or educational diagrams after your answer.
-
-Write the explanation naturally.
-"""
-
-    # MODEL ROUTING
-
-    if is_complex_question(message):
-
-        model_order = [
-            GEMINI_MODEL,
-            GEMINI_FAST_MODEL,
-            GEMINI_BACKUP_MODEL
-        ]
+        terms.add(normalized[:-1])
 
     else:
 
-        model_order = [
-            GEMINI_FAST_MODEL,
-            GEMINI_MODEL,
-            GEMINI_BACKUP_MODEL
-        ]
+        terms.add(normalized + "s")
 
-    unique_models = []
+    return {
+        normalize_text(term)
+        for term in terms
+        if normalize_text(term)
+    }
 
-    for model in model_order:
 
-        if model and model not in unique_models:
-            unique_models.append(model)
+def score_image_relevance(
+    item,
+    query,
+    visual_type,
+    topic=None
+):
 
-    token_limit = get_token_limit(message)
-
-    for model in unique_models:
-
-        pieces = []
-
-        try:
-
-            if model == GEMINI_FAST_MODEL:
-
-                config = types.GenerateContentConfig(
-                    max_output_tokens=token_limit,
-                    temperature=0.3,
-                    system_instruction=instruction,
-                    thinking_config=types.ThinkingConfig(
-                        thinking_level="LOW"
-                    )
-                )
-
-            else:
-
-                config = types.GenerateContentConfig(
-                    max_output_tokens=token_limit,
-                    temperature=0.3,
-                    system_instruction=instruction
-                )
-
-            logger.info(
-                "Trying Gemini model: %s | Token limit: %s",
-                model,
-                token_limit
-            )
-
-            for chunk in gemini_client.models.generate_content_stream(
-                model=model,
-                contents=contents,
-                config=config
-            ):
-
-                chunk_text = getattr(
-                    chunk,
-                    "text",
-                    None
-                )
-
-                if chunk_text:
-
-                    pieces.append(chunk_text)
-
-                    yield "".join(pieces)
-
-            if pieces:
-
-                logger.info(
-                    "Gemini response completed using %s",
-                    model
-                )
-
-                return
-
-        except Exception as error:
-
-            logger.warning(
-                "Gemini model %s failed: %s",
-                model,
-                type(error).__name__
-            )
-
-            if pieces:
-
-                yield "".join(pieces)
-                return
-
-            continue
-
-    yield (
-        "Alpha AI could not generate a response. "
-        "Please try again later."
+    topic = normalize_text(
+        topic or query
     )
+
+    query_text = normalize_text(query)
+
+    item_text = get_item_text(item)
+
+    if not item_text:
+        return 0.0
+
+    item_words = set(
+        item_text.split()
+    )
+
+    topic_terms = get_topic_terms(topic)
+
+    score = 0.0
+
+    # Exact topic phrase.
+
+    if topic and topic in item_text:
+
+        score += 2.0
+
+    # Topic term coverage.
+
+    matched_terms = [
+        term
+        for term in topic_terms
+        if term in item_text
+    ]
+
+    if matched_terms:
+
+        score += min(
+            len(matched_terms) * 0.35,
+            2.0
+        )
+
+    # Core topic word coverage.
+
+    core_words = set(
+        topic.split()
+    )
+
+    core_matches = core_words.intersection(
+        item_words
+    )
+
+    if core_words:
+
+        score += (
+            len(core_matches)
+            / len(core_words)
+        ) * 1.5
+
+    # Query phrase relevance.
+
+    if query_text and query_text in item_text:
+
+        score += 0.5
+
+    # Title relevance gets extra weight.
+
+    title = normalize_text(
+        item.get("title", "")
+    )
+
+    if topic and topic in title:
+
+        score += 1.0
+
+    title_words = set(
+        title.split()
+    )
+
+    if core_words.intersection(title_words):
+
+        score += 0.5
+
+    # Metadata signals.
+
+    tags = item.get("tags", [])
+
+    tag_text = normalize_text(
+        " ".join(
+            tag.get("name", "")
+            if isinstance(tag, dict)
+            else str(tag)
+            for tag in tags
+        )
+    )
+
+    if topic and topic in tag_text:
+
+        score += 0.8
+
+    if any(
+        term in tag_text
+        for term in topic_terms
+    ):
+
+        score += 0.5
+
+    # Diagram-specific relevance.
+
+    if visual_type == "diagram":
+
+        diagram_terms = {
+            "diagram",
+            "labelled",
+            "labeled",
+            "anatomy",
+            "structure",
+            "educational",
+            "scientific",
+            "illustration",
+            "chart",
+            "schematic",
+            "biology",
+            "medical",
+            "anatomical",
+            "process",
+            "cross section",
+            "cross-section"
+        }
+
+        if item_words.intersection(diagram_terms):
+
+            score += 1.5
+
+        # Prefer labelled educational diagrams.
+
+        if (
+            "labelled" in item_text
+            or "labeled" in item_text
+        ):
+
+            score += 0.7
+
+        if (
+            "anatomy" in item_text
+            or "anatomical" in item_text
+        ):
+
+            score += 0.5
+
+    return score
 
 
 # ============================================================
-# OPENVERSE IMAGE SEARCH
+# OPENVERSE RESULT PROCESSING
 # ============================================================
 
 def get_item_text(item):
@@ -1300,68 +1539,50 @@ def get_item_text(item):
     )
 
 
-# ============================================================
-# IMAGE RELEVANCE RANKING
-# ============================================================
+def search_openverse_once(query, page_size=20):
 
-def score_image_relevance(item, query, visual_type):
+    try:
 
-    query_words = set(
-        normalize_text(query).split()
-    )
+        response = requests.get(
+            OPENVERSE_API,
+            params={
+                "q": query[:180],
+                "page_size": page_size,
+                "mature": "false"
+            },
+            headers={
+                "User-Agent": "AlphaAI/1.0"
+            },
+            timeout=12
+        )
 
-    if not query_words:
-        return 0
+        response.raise_for_status()
 
-    item_text = get_item_text(item)
+        return response.json().get(
+            "results",
+            []
+        )
 
-    item_words = set(
-        item_text.split()
-    )
+    except Exception as error:
 
-    overlap = query_words.intersection(
-        item_words
-    )
+        logger.warning(
+            "Openverse query failed (%s): %s",
+            query,
+            type(error).__name__
+        )
 
-    score = len(overlap) / max(
-        len(query_words),
-        1
-    )
-
-    if normalize_text(query) in item_text:
-        score += 0.5
-
-    if visual_type == "diagram":
-
-        diagram_words = {
-            "diagram",
-            "labelled",
-            "labeled",
-            "anatomy",
-            "structure",
-            "educational",
-            "scientific",
-            "illustration",
-            "chart",
-            "schematic"
-        }
-
-        if item_words.intersection(diagram_words):
-            score += 0.4
-        else:
-            score -= 0.25
-
-    return score
+        return []
 
 
 # ============================================================
-# MULTIPLE IMAGE SEARCH
+# MULTI-QUERY IMAGE SEARCH
 # ============================================================
 
 def search_images(
     query,
     limit=MAX_GALLERY_IMAGES,
-    visual_type="photo"
+    visual_type="photo",
+    topic=None
 ):
 
     try:
@@ -1371,27 +1592,264 @@ def search_images(
             MAX_GALLERY_IMAGES
         )
 
-        response = requests.get(
-            OPENVERSE_API,
-            params={
-                "q": query[:180],
-                "page_size": 20,
-                "mature": "false"
-            },
-            headers={
-                "User-Agent": "AlphaAI/1.0"
-            },
-            timeout=8
+        topic = topic or query
+
+        queries = build_multi_search_queries(
+            query,
+            topic,
+            visual_type
         )
 
-        response.raise_for_status()
+        all_results = []
 
-        results = response.json().get(
-            "results",
-            []
-        )
+        # Search multiple queries.
+
+        for search_query in queries:
+
+            results = search_openverse_once(
+                search_query,
+                page_size=20
+            )
+
+            all_results.extend(results)
 
         usable = []
+
+        seen_urls = set()
+
+        for item in all_results:
+
+            image_url = (
+                item.get("thumbnail")
+                or item.get("url")
+            )
+
+            if not image_url:
+                continue
+
+            parsed = urlparse(image_url)
+
+            if parsed.scheme != "https":
+                continue
+
+            if image_url in seen_urls:
+                continue
+
+            seen_urls.add(image_url)
+
+            score = score_image_relevance(
+                item,
+                query,
+                visual_type,
+                topic
+            )
+
+            # Do not use overly strict thresholds.
+            # Useful images may have sparse metadata.
+
+            minimum_score = (
+                0.25
+                if visual_type == "diagram"
+                else 0.10
+            )
+
+            if score < minimum_score:
+                continue
+
+            usable.append({
+                "image_url": image_url,
+                "title": item.get("title") or "Untitled image",
+                "description": item.get("description") or "",
+                "creator": item.get("creator") or "Creator not listed",
+                "license": item.get("license") or "Licence not listed",
+                "license_url": item.get("license_url") or "",
+                "source_url": item.get("foreign_landing_url") or "",
+                "score": score
+            })
+
+        usable.sort(
+            key=lambda item: item["score"],
+            reverse=True
+        )
+
+        return usable[:limit]
+
+    except Exception as error:
+
+        logger.exception(
+            "Openverse multi-query search failed: %s",
+            error
+        )
+
+        return []
+
+
+# ============================================================
+# NEW FEATURE 3:
+# IMPROVED EDUCATIONAL DIAGRAM SEARCH
+# ============================================================
+
+DIAGRAM_SEARCH_VARIANTS = {
+
+    "heart": [
+        "human heart labelled anatomy diagram",
+        "human heart chambers educational illustration",
+        "heart structure aorta ventricles atria diagram",
+        "human cardiovascular anatomy diagram"
+    ],
+
+    "human heart": [
+        "human heart labelled anatomy diagram",
+        "human heart chambers educational illustration",
+        "heart structure aorta ventricles atria diagram",
+        "human cardiovascular anatomy diagram"
+    ],
+
+    "brain": [
+        "human brain labelled anatomy diagram",
+        "brain cerebrum cerebellum brainstem diagram",
+        "human brain structure educational illustration"
+    ],
+
+    "human brain": [
+        "human brain labelled anatomy diagram",
+        "brain cerebrum cerebellum brainstem diagram",
+        "human brain structure educational illustration"
+    ],
+
+    "lungs": [
+        "human lungs labelled anatomy diagram",
+        "respiratory system lungs bronchi alveoli diagram",
+        "human lungs structure educational illustration"
+    ],
+
+    "human lungs": [
+        "human lungs labelled anatomy diagram",
+        "respiratory system lungs bronchi alveoli diagram",
+        "human lungs structure educational illustration"
+    ],
+
+    "photosynthesis": [
+        "photosynthesis labelled educational diagram",
+        "photosynthesis light reaction calvin cycle diagram",
+        "photosynthesis process in plants illustration",
+        "chloroplast photosynthesis scientific diagram"
+    ],
+
+    "water cycle": [
+        "water cycle labelled educational diagram",
+        "hydrological cycle evaporation condensation precipitation",
+        "water cycle science illustration"
+    ],
+
+    "circulatory system": [
+        "human circulatory system labelled diagram",
+        "blood circulation anatomy educational illustration",
+        "human cardiovascular system diagram"
+    ],
+
+    "respiratory system": [
+        "human respiratory system labelled diagram",
+        "lungs bronchi alveoli respiratory anatomy",
+        "respiration process educational illustration"
+    ],
+
+    "digestive system": [
+        "human digestive system labelled diagram",
+        "digestive tract anatomy educational illustration",
+        "stomach intestines liver pancreas diagram"
+    ],
+
+    "nervous system": [
+        "human nervous system labelled diagram",
+        "central peripheral nervous system illustration",
+        "brain spinal cord nerves anatomy diagram"
+    ],
+
+    "plant cell": [
+        "plant cell labelled educational diagram",
+        "plant cell organelles structure diagram",
+        "plant cell anatomy illustration"
+    ],
+
+    "animal cell": [
+        "animal cell labelled educational diagram",
+        "animal cell organelles structure diagram",
+        "animal cell anatomy illustration"
+    ],
+
+    "human cell": [
+        "animal cell labelled educational diagram",
+        "human cell organelles structure diagram",
+        "eukaryotic cell educational illustration"
+    ],
+
+    "dna": [
+        "DNA double helix labelled diagram",
+        "DNA structure base pairs educational illustration",
+        "DNA molecule scientific diagram"
+    ],
+
+    "neuron": [
+        "neuron labelled structure diagram",
+        "nerve cell anatomy educational illustration",
+        "neuron dendrites axon cell body diagram"
+    ],
+
+    "mitochondria": [
+        "mitochondria labelled biology diagram",
+        "mitochondrion structure educational illustration",
+        "mitochondria inner outer membrane diagram"
+    ],
+
+    "chloroplast": [
+        "chloroplast labelled biology diagram",
+        "chloroplast structure educational illustration",
+        "chloroplast thylakoid stroma diagram"
+    ],
+
+    "solar system": [
+        "solar system labelled planets educational diagram",
+        "solar system astronomy illustration",
+        "solar system planets orbit diagram"
+    ]
+}
+
+
+def search_educational_diagram(topic, query=None):
+
+    normalized_topic = normalize_text(
+        topic
+    )
+
+    # Use topic-specific variants when available.
+
+    queries = DIAGRAM_SEARCH_VARIANTS.get(
+        normalized_topic,
+        []
+    )
+
+    if not queries:
+
+        queries = [
+            normalized_topic + " labelled diagram",
+            normalized_topic + " labeled educational illustration",
+            normalized_topic + " anatomy structure diagram",
+            normalized_topic + " scientific educational chart"
+        ]
+
+    if query:
+
+        queries.append(query)
+
+    results_by_url = {}
+
+    for search_query in queries:
+
+        results = search_openverse_once(
+            search_query,
+            page_size=20
+        )
 
         for item in results:
 
@@ -1410,117 +1868,48 @@ def search_images(
 
             score = score_image_relevance(
                 item,
-                query,
-                visual_type
+                search_query,
+                "diagram",
+                normalized_topic
             )
 
-            minimum_score = (
-                0.15
-                if visual_type == "diagram"
-                else 0.10
-            )
+            # Preserve useful results with sparse metadata.
+
+            minimum_score = 0.15
 
             if score < minimum_score:
                 continue
 
-            usable.append({
+            if image_url in results_by_url:
+
+                results_by_url[image_url]["score"] = max(
+                    results_by_url[image_url]["score"],
+                    score
+                )
+
+                continue
+
+            results_by_url[image_url] = {
                 "image_url": image_url,
-                "title": item.get("title") or "Untitled image",
+                "title": item.get("title") or "Educational diagram",
+                "description": item.get("description") or "",
                 "creator": item.get("creator") or "Creator not listed",
                 "license": item.get("license") or "Licence not listed",
                 "license_url": item.get("license_url") or "",
                 "source_url": item.get("foreign_landing_url") or "",
                 "score": score
-            })
+            }
 
-        usable.sort(
-            key=lambda item: item["score"],
-            reverse=True
-        )
-
-        unique = []
-        seen_urls = set()
-
-        for item in usable:
-
-            url = item["image_url"]
-
-            if url in seen_urls:
-                continue
-
-            seen_urls.add(url)
-            unique.append(item)
-
-            if len(unique) >= limit:
-                break
-
-        return unique
-
-    except Exception as error:
-
-        logger.warning(
-            "Openverse search failed: %s",
-            error
-        )
-
-        return []
-
-
-# ============================================================
-# EDUCATIONAL DIAGRAM SEARCH
-# ============================================================
-
-def search_educational_diagram(topic):
-
-    results = search_images(
-        topic,
-        limit=MAX_GALLERY_IMAGES,
-        visual_type="diagram"
+    results = list(
+        results_by_url.values()
     )
 
-    if not results:
-        return []
-
-    diagram_terms = {
-        "diagram",
-        "labelled",
-        "labeled",
-        "anatomy",
-        "structure",
-        "educational",
-        "scientific",
-        "illustration",
-        "chart",
-        "schematic",
-        "biology",
-        "medical"
-    }
-
-    accepted = []
-
-    for item in results:
-
-        title = normalize_text(
-            item.get("title", "")
-        )
-
-        description = get_item_text(item)
-
-        words = set(
-            (title + " " + description).split()
-        )
-
-        if words.intersection(diagram_terms):
-            item["score"] += 0.3
-
-        accepted.append(item)
-
-    accepted.sort(
+    results.sort(
         key=lambda item: item["score"],
         reverse=True
     )
 
-    return accepted[:MAX_GALLERY_IMAGES]
+    return results[:MAX_GALLERY_IMAGES]
 
 
 # ============================================================
@@ -1881,6 +2270,11 @@ def build_inline_answer(message, answer):
         ""
     )
 
+    topic = classification.get(
+        "topic",
+        query
+    )
+
     if not query:
 
         return (
@@ -1890,7 +2284,11 @@ def build_inline_answer(message, answer):
 
     if visual_type == "diagram":
 
+        # Pass the normalized topic separately from
+        # the expanded query.
+
         results = search_educational_diagram(
+            topic,
             query
         )
 
@@ -1901,7 +2299,8 @@ def build_inline_answer(message, answer):
         results = search_images(
             query,
             limit=MAX_GALLERY_IMAGES,
-            visual_type="photo"
+            visual_type="photo",
+            topic=topic
         )
 
         visual_label = "related images"
@@ -1929,6 +2328,292 @@ def build_inline_answer(message, answer):
     return (
         gallery_items,
         f"Found {count} relevant {visual_label}."
+    )
+
+
+# ============================================================
+# GEMINI CHAT ENGINE
+# HIGH TOKEN + EMOJI SUPPORT
+# ============================================================
+
+def stream_chat_response(history, message):
+
+    if not gemini_client:
+
+        yield "Gemini API key is not configured."
+        return
+
+    calculator_result = calculate_expression(
+        message.strip()
+    )
+
+    if calculator_result is not None:
+
+        yield f"**Answer:** {calculator_result}"
+        return
+
+    contents = []
+
+    for item in history[-6:]:
+
+        role = item.get("role")
+        content = item.get("content", "")
+
+        if not isinstance(content, str):
+            continue
+
+        if role == "user":
+
+            contents.append(
+                types.Content(
+                    role="user",
+                    parts=[
+                        types.Part(text=content)
+                    ]
+                )
+            )
+
+        elif role == "assistant":
+
+            contents.append(
+                types.Content(
+                    role="model",
+                    parts=[
+                        types.Part(text=content)
+                    ]
+                )
+            )
+
+    contents.append(
+        types.Content(
+            role="user",
+            parts=[
+                types.Part(text=message)
+            ]
+        )
+    )
+
+    visual_request = should_make_visuals(message)
+
+    instruction = """
+You are Alpha AI, an advanced and helpful AI assistant.
+
+Your tagline is THINK BEYOND LIMITS.
+
+================================================
+ANSWER QUALITY
+================================================
+
+- Give detailed, informative and useful answers.
+- Do not unnecessarily shorten explanations.
+- Explain important concepts clearly.
+- Use headings and subheadings when appropriate.
+- Include examples when they improve understanding.
+- Explain technical topics step by step.
+- For educational questions, provide thorough explanations.
+- For science questions, explain the underlying principles.
+- For coding questions, provide complete code when requested.
+- Avoid repeating the same information.
+- Keep simple questions reasonably concise.
+- Follow the user's requested answer length.
+
+================================================
+RESPONSE LENGTH
+================================================
+
+- Normal questions: provide a useful, detailed answer.
+- Detailed questions: provide a comprehensive explanation.
+- Requests for long answers: use the available output-token budget.
+- Never deliberately give an incomplete answer just to be short.
+- Do not add unnecessary paragraphs just to make an answer longer.
+
+================================================
+UNIVERSAL EMOJI SUPPORT
+================================================
+
+Use Unicode emojis naturally in your answers.
+
+Examples:
+
+General:
+😀 😃 😎 🤔 💡 🎯
+
+Science:
+🔬 🧪 🧬 🧠 ⚛️
+
+Space:
+🚀 🌍 🌕 🪐 ☀️ 🌌
+
+Technology:
+💻 🤖 📱 ⚙️ 🔋
+
+Nature:
+🌳 🌱 🌊 🐅 🦋
+
+Education:
+📚 ✏️ 🎓 📝
+
+Business:
+💼 📈 📊 💰
+
+Flags:
+🇮🇳 🇳🇴 🇺🇸 🇬🇧 🇯🇵 🇦🇷 🇫🇷
+
+Rules:
+- Use relevant emojis naturally.
+- Do not put emojis in every sentence.
+- Use country flag emojis when discussing countries.
+- Use science emojis when discussing scientific topics.
+- Use suitable emojis in headings and lists when helpful.
+- Support the full range of standard Unicode emojis.
+- Do not replace important technical information with emojis.
+- Never invent an emoji or a country flag.
+
+================================================
+EDUCATION
+================================================
+
+- Explain scientific topics accurately.
+- Explain processes in logical order.
+- Include important terminology.
+- Distinguish scientific facts from theories.
+- Use equations and examples where useful.
+
+================================================
+CODING
+================================================
+
+- When complete code is requested, provide complete code.
+- Avoid leaving out important functions.
+- Explain important configuration requirements.
+- Do not pretend that code has been tested or deployed.
+
+================================================
+VISUALS
+================================================
+
+- The application may search for relevant images
+  after the text answer.
+- Do not claim that you personally generated or displayed an image.
+- Do not invent image links.
+
+================================================
+IDENTITY
+================================================
+
+You are Alpha AI, not another AI assistant.
+"""
+
+    if visual_request:
+
+        instruction += """
+This question may receive relevant photographs
+or educational diagrams after your answer.
+
+Write the explanation naturally.
+"""
+
+    if is_complex_question(message):
+
+        model_order = [
+            GEMINI_MODEL,
+            GEMINI_FAST_MODEL,
+            GEMINI_BACKUP_MODEL
+        ]
+
+    else:
+
+        model_order = [
+            GEMINI_FAST_MODEL,
+            GEMINI_MODEL,
+            GEMINI_BACKUP_MODEL
+        ]
+
+    unique_models = []
+
+    for model in model_order:
+
+        if model and model not in unique_models:
+            unique_models.append(model)
+
+    token_limit = get_token_limit(message)
+
+    for model in unique_models:
+
+        pieces = []
+
+        try:
+
+            if model == GEMINI_FAST_MODEL:
+
+                config = types.GenerateContentConfig(
+                    max_output_tokens=token_limit,
+                    temperature=0.3,
+                    system_instruction=instruction,
+                    thinking_config=types.ThinkingConfig(
+                        thinking_level="LOW"
+                    )
+                )
+
+            else:
+
+                config = types.GenerateContentConfig(
+                    max_output_tokens=token_limit,
+                    temperature=0.3,
+                    system_instruction=instruction
+                )
+
+            logger.info(
+                "Trying Gemini model: %s | Token limit: %s",
+                model,
+                token_limit
+            )
+
+            for chunk in gemini_client.models.generate_content_stream(
+                model=model,
+                contents=contents,
+                config=config
+            ):
+
+                chunk_text = getattr(
+                    chunk,
+                    "text",
+                    None
+                )
+
+                if chunk_text:
+
+                    pieces.append(chunk_text)
+
+                    yield "".join(pieces)
+
+            if pieces:
+
+                logger.info(
+                    "Gemini response completed using %s",
+                    model
+                )
+
+                return
+
+        except Exception as error:
+
+            logger.warning(
+                "Gemini model %s failed: %s",
+                model,
+                type(error).__name__
+            )
+
+            if pieces:
+
+                yield "".join(pieces)
+                return
+
+            continue
+
+    yield (
+        "Alpha AI could not generate a response. "
+        "Please try again later."
     )
 
 
@@ -2538,8 +3223,6 @@ def chat_function(
 
     answer = ""
 
-    # TEXT RESPONSE FIRST
-
     for partial_answer in stream_chat_response(
         previous_messages,
         message
@@ -2575,8 +3258,8 @@ def chat_function(
         answer
     )
 
-    # IMAGE SEARCH ONLY AFTER TEXT ANSWER.
-    # NORMAL CHAT NEVER STARTS VIDEO GENERATION.
+    # Image search only happens after the text answer.
+    # Normal chat never starts video generation.
 
     if should_make_visuals(message):
 
@@ -3221,9 +3904,10 @@ Alpha AI supports:
 
 ### 🌍 Visual Search
 - Automatic visual selection
-- Automatic multiple-image search
+- Smart multi-query image search
+- Semantic image relevance ranking
+- Improved educational diagram search
 - Up to 10 image results per search
-- Image relevance ranking
 - Historical and geographical photographs
 - Space and astronomy photographs
 - Animal and wildlife photographs
