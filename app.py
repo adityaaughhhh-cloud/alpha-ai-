@@ -7,13 +7,13 @@ import uuid
 import sqlite3
 import logging
 import tempfile
-import base64
-
+import textwrap
 from pathlib import Path
+from urllib.parse import urlparse
 
 import gradio as gr
 import requests
-
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 from google import genai
 from google.genai import types
 
@@ -21,123 +21,48 @@ from google.genai import types
 # ============================================================
 # ALPHA AI
 # THINK BEYOND LIMITS
+# Visual answers: Openverse + local diagrams + optional FLUX
 # ============================================================
 
 logging.basicConfig(level=logging.INFO)
-
 logger = logging.getLogger("alpha_ai")
 
 APP_NAME = "Alpha AI"
-
 PORT = int(os.getenv("PORT", "10000"))
-
 
 # ============================================================
 # ENVIRONMENT VARIABLES
 # ============================================================
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
-
-GEMINI_MODEL = os.getenv(
-    "GEMINI_MODEL",
-    "gemini-3.8-flash"
-)
-
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
 GEMINI_BACKUP_MODEL = os.getenv(
-    "GEMINI_BACKUP_MODEL",
-    "gemini-3.5-flash-lite"
+    "GEMINI_BACKUP_MODEL", "gemini-3.5-flash-lite"
 )
 
-CLOUDFLARE_API_TOKEN = os.getenv(
-    "CLOUDFLARE_API_TOKEN",
-    ""
-)
-
-CLOUDFLARE_ACCOUNT_ID = os.getenv(
-    "CLOUDFLARE_ACCOUNT_ID",
-    ""
-)
-
+CLOUDFLARE_API_TOKEN = os.getenv("CLOUDFLARE_API_TOKEN", "")
+CLOUDFLARE_ACCOUNT_ID = os.getenv("CLOUDFLARE_ACCOUNT_ID", "")
 IMAGE_MODEL = os.getenv(
-    "IMAGE_MODEL",
-    "@cf/black-forest-labs/flux-1-schnell"
+    "IMAGE_MODEL", "@cf/black-forest-labs/flux-1-schnell"
 )
 
-MAGIC_HOUR_API_KEY = os.getenv(
-    "MAGIC_HOUR_API_KEY",
-    ""
-)
-
+# Magic Hour video generation remains available in its own tab.
+MAGIC_HOUR_API_KEY = os.getenv("MAGIC_HOUR_API_KEY", "")
 MAGIC_HOUR_BASE_URL = "https://api.magichour.ai"
+MAGIC_HOUR_VIDEO_MODEL = os.getenv("MAGIC_HOUR_VIDEO_MODEL", "ltx-2.5")
+MAGIC_HOUR_VIDEO_RESOLUTION = os.getenv("MAGIC_HOUR_VIDEO_RESOLUTION", "480p")
 
-MAGIC_HOUR_VIDEO_MODEL = os.getenv(
-    "MAGIC_HOUR_VIDEO_MODEL",
-    "ltx-2.5"
-)
+DATABASE_PATH = os.getenv("DATABASE_PATH", "alpha_data/alpha.db")
+MAX_OUTPUT_TOKENS = int(os.getenv("MAX_OUTPUT_TOKENS", "4096"))
 
-MAGIC_HOUR_VIDEO_RESOLUTION = os.getenv(
-    "MAGIC_HOUR_VIDEO_RESOLUTION",
-    "480p"
-)
-
-DATABASE_PATH = os.getenv(
-    "DATABASE_PATH",
-    "alpha_data/alpha.db"
-)
-
-MAX_OUTPUT_TOKENS = int(
-    os.getenv("MAX_OUTPUT_TOKENS", "4096")
-)
-
-
-# ============================================================
-# STORAGE
-# ============================================================
-
+OPENVERSE_API = "https://api.openverse.org/v1/images/"
+IMAGE_FOLDER = Path(tempfile.gettempdir()) / "alpha_visuals"
+IMAGE_FOLDER.mkdir(parents=True, exist_ok=True)
 VIDEO_FOLDER = Path("/tmp/alpha_generated")
+VIDEO_FOLDER.mkdir(parents=True, exist_ok=True)
+Path(DATABASE_PATH).parent.mkdir(parents=True, exist_ok=True)
 
-VIDEO_FOLDER.mkdir(
-    parents=True,
-    exist_ok=True
-)
-
-Path(DATABASE_PATH).parent.mkdir(
-    parents=True,
-    exist_ok=True
-)
-
-
-# ============================================================
-# API CLIENTS
-# ============================================================
-
-gemini_client = None
-
-if GEMINI_API_KEY:
-
-    gemini_client = genai.Client(
-        api_key=GEMINI_API_KEY
-    )
-
-
-# ============================================================
-# VIDEO REQUEST DETECTION
-# ============================================================
-
-VIDEO_INTENT = re.compile(
-    r"\b(generate|create|make|produce|render)\b"
-    r".{0,100}\b(video|animation|movie|clip)\b"
-    r"|\b(video|animation|movie|clip)\b"
-    r".{0,100}\b(of|about|showing)\b",
-    re.IGNORECASE
-)
-
-
-def is_video_request(message):
-
-    return bool(
-        VIDEO_INTENT.search(message or "")
-    )
+gemini_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
 
 # ============================================================
@@ -145,65 +70,36 @@ def is_video_request(message):
 # ============================================================
 
 def get_db():
-
-    connection = sqlite3.connect(
-        DATABASE_PATH,
-        timeout=30
-    )
-
+    connection = sqlite3.connect(DATABASE_PATH, timeout=30)
     connection.row_factory = sqlite3.Row
-
     return connection
 
 
 def initialize_database():
-
     with get_db() as db:
-
         db.execute("""
             CREATE TABLE IF NOT EXISTS conversations (
-
                 id TEXT PRIMARY KEY,
-
                 owner TEXT NOT NULL,
-
                 title TEXT NOT NULL,
-
-                created_at TIMESTAMP
-                DEFAULT CURRENT_TIMESTAMP
-
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
-
         db.execute("""
             CREATE TABLE IF NOT EXISTS messages (
-
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-
                 conversation_id TEXT NOT NULL,
-
                 role TEXT NOT NULL,
-
                 content TEXT NOT NULL,
-
-                created_at TIMESTAMP
-                DEFAULT CURRENT_TIMESTAMP
-
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
-
         db.execute("""
             CREATE TABLE IF NOT EXISTS video_projects (
-
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-
                 owner TEXT NOT NULL,
-
                 project_id TEXT NOT NULL,
-
-                created_at TIMESTAMP
-                DEFAULT CURRENT_TIMESTAMP
-
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
 
@@ -216,135 +112,56 @@ initialize_database()
 # ============================================================
 
 def create_conversation(owner):
-
     conversation_id = str(uuid.uuid4())
-
     with get_db() as db:
-
         db.execute(
-            """
-            INSERT INTO conversations
-            (id, owner, title)
-            VALUES (?, ?, ?)
-            """,
-            (
-                conversation_id,
-                owner,
-                "New conversation"
-            )
+            "INSERT INTO conversations (id, owner, title) VALUES (?, ?, ?)",
+            (conversation_id, owner, "New conversation")
         )
-
     return conversation_id
 
 
 def get_conversations(owner):
-
     with get_db() as db:
-
         rows = db.execute(
-            """
-            SELECT id, title
-            FROM conversations
-            WHERE owner = ?
-            ORDER BY created_at DESC
-            """,
+            """SELECT id, title FROM conversations
+               WHERE owner = ? ORDER BY created_at DESC""",
             (owner,)
         ).fetchall()
-
-    return [
-        (row["title"], row["id"])
-        for row in rows
-    ]
+    return [(row["title"], row["id"]) for row in rows]
 
 
 def save_message(conversation_id, role, content):
-
     with get_db() as db:
-
         db.execute(
-            """
-            INSERT INTO messages
+            """INSERT INTO messages (conversation_id, role, content)
+               VALUES (?, ?, ?)""",
             (conversation_id, role, content)
-            VALUES (?, ?, ?)
-            """,
-            (
-                conversation_id,
-                role,
-                content
-            )
         )
 
 
 def load_messages(conversation_id):
-
     with get_db() as db:
-
         rows = db.execute(
-            """
-            SELECT role, content
-            FROM messages
-            WHERE conversation_id = ?
-            ORDER BY id
-            """,
+            """SELECT role, content FROM messages
+               WHERE conversation_id = ? ORDER BY id""",
             (conversation_id,)
         ).fetchall()
-
-    return [
-        {
-            "role": row["role"],
-            "content": row["content"]
-        }
-        for row in rows
-    ]
+    return [{"role": row["role"], "content": row["content"]} for row in rows]
 
 
 def rename_conversation(conversation_id, title):
-
     with get_db() as db:
-
         db.execute(
-            """
-            UPDATE conversations
-            SET title = ?
-            WHERE id = ?
-            """,
-            (
-                title[:80],
-                conversation_id
-            )
+            "UPDATE conversations SET title = ? WHERE id = ?",
+            (title[:80], conversation_id)
         )
 
 
 def delete_conversation(conversation_id):
-
     with get_db() as db:
-
-        db.execute(
-            "DELETE FROM messages WHERE conversation_id = ?",
-            (conversation_id,)
-        )
-
-        db.execute(
-            "DELETE FROM conversations WHERE id = ?",
-            (conversation_id,)
-        )
-
-
-def save_video_project(owner, project_id):
-
-    with get_db() as db:
-
-        db.execute(
-            """
-            INSERT INTO video_projects
-            (owner, project_id)
-            VALUES (?, ?)
-            """,
-            (
-                owner,
-                project_id
-            )
-        )
+        db.execute("DELETE FROM messages WHERE conversation_id = ?", (conversation_id,))
+        db.execute("DELETE FROM conversations WHERE id = ?", (conversation_id,))
 
 
 # ============================================================
@@ -352,96 +169,49 @@ def save_video_project(owner, project_id):
 # ============================================================
 
 ALLOWED_OPERATORS = {
-
     ast.Add: lambda a, b: a + b,
-
     ast.Sub: lambda a, b: a - b,
-
     ast.Mult: lambda a, b: a * b,
-
     ast.Div: lambda a, b: a / b,
-
     ast.Pow: lambda a, b: a ** b,
-
     ast.Mod: lambda a, b: a % b,
-
     ast.USub: lambda a: -a,
-
-    ast.UAdd: lambda a: +a
-
+    ast.UAdd: lambda a: +a,
 }
 
 
 def calculate_expression(expression):
-
     try:
-
-        tree = ast.parse(
-            expression,
-            mode="eval"
-        )
+        tree = ast.parse(expression, mode="eval")
 
         def evaluate(node):
-
             if isinstance(node, ast.Expression):
-
                 return evaluate(node.body)
-
             if isinstance(node, ast.Constant):
-
                 if isinstance(node.value, (int, float)):
-
                     return node.value
-
                 raise ValueError("Invalid number")
-
             if isinstance(node, ast.BinOp):
-
                 operator_type = type(node.op)
-
                 if operator_type not in ALLOWED_OPERATORS:
-
                     raise ValueError("Unsupported operator")
-
                 left = evaluate(node.left)
-
                 right = evaluate(node.right)
-
-                if operator_type == ast.Pow:
-
-                    if abs(right) > 100:
-
-                        raise ValueError("Exponent too large")
-
-                return ALLOWED_OPERATORS[operator_type](
-                    left,
-                    right
-                )
-
+                if operator_type == ast.Pow and abs(right) > 100:
+                    raise ValueError("Exponent too large")
+                return ALLOWED_OPERATORS[operator_type](left, right)
             if isinstance(node, ast.UnaryOp):
-
                 operator_type = type(node.op)
-
                 if operator_type not in ALLOWED_OPERATORS:
-
                     raise ValueError("Unsupported operator")
-
-                return ALLOWED_OPERATORS[operator_type](
-                    evaluate(node.operand)
-                )
-
+                return ALLOWED_OPERATORS[operator_type](evaluate(node.operand))
             raise ValueError("Invalid expression")
 
         result = evaluate(tree)
-
         if not math.isfinite(float(result)):
-
             raise ValueError("Result is not finite")
-
         return str(result)
-
     except Exception:
-
         return None
 
 
@@ -450,1293 +220,631 @@ def calculate_expression(expression):
 # ============================================================
 
 def generate_chat_response(history, message):
-
     if not gemini_client:
-
         return "Gemini API key is not configured."
 
-    calculator_result = calculate_expression(
-        message.strip()
-    )
-
+    calculator_result = calculate_expression(message.strip())
     if calculator_result is not None:
-
         return f"**Answer:** {calculator_result}"
 
     contents = []
-
     for item in history[-20:]:
-
         if item["role"] == "user":
-
-            contents.append(
-                types.Content(
-                    role="user",
-                    parts=[
-                        types.Part(
-                            text=item["content"]
-                        )
-                    ]
-                )
-            )
-
+            contents.append(types.Content(
+                role="user",
+                parts=[types.Part(text=item["content"])]
+            ))
         elif item["role"] == "assistant":
+            contents.append(types.Content(
+                role="model",
+                parts=[types.Part(text=item["content"])]
+            ))
 
-            contents.append(
-                types.Content(
-                    role="model",
-                    parts=[
-                        types.Part(
-                            text=item["content"]
-                        )
-                    ]
-                )
-            )
-
-    contents.append(
-        types.Content(
-            role="user",
-            parts=[
-                types.Part(text=message)
-            ]
-        )
-    )
+    contents.append(types.Content(
+        role="user",
+        parts=[types.Part(text=message)]
+    ))
 
     try:
-
         response = gemini_client.models.generate_content(
-
             model=GEMINI_MODEL,
-
             contents=contents,
-
             config=types.GenerateContentConfig(
-
                 max_output_tokens=MAX_OUTPUT_TOKENS,
-
                 temperature=0.7
-
             )
-
         )
-
         return response.text or "No response received."
-
     except Exception as first_error:
-
-        logger.warning(
-            "Primary Gemini model failed: %s",
-            type(first_error).__name__
-        )
-
+        logger.warning("Primary Gemini model failed: %s", type(first_error).__name__)
         try:
-
             response = gemini_client.models.generate_content(
-
                 model=GEMINI_BACKUP_MODEL,
-
                 contents=contents,
-
                 config=types.GenerateContentConfig(
-
                     max_output_tokens=MAX_OUTPUT_TOKENS
-
                 )
-
             )
-
             return response.text or "No response received."
-
         except Exception:
-
-            logger.exception(
-                "Gemini backup model failed"
-            )
-
-            return (
-                "Alpha AI could not generate a response. "
-                "Please try again later."
-            )
+            logger.exception("Gemini backup model failed")
+            return "Alpha AI could not generate a response. Please try again later."
 
 
 # ============================================================
-# MAGIC HOUR API
+# VISUAL ROUTING
 # ============================================================
 
-def magic_headers():
+FUTURE_INTENT = re.compile(
+    r"\b(future|futuristic|in 2050|in 2100|in 2200|"
+    r"century|what will .* look like|imagine|concept art|"
+    r"make an ai image|generate an image)\b",
+    re.IGNORECASE
+)
 
-    if not MAGIC_HOUR_API_KEY:
+NON_VISUAL_INTENT = re.compile(
+    r"^\s*(hi|hello|hey|thanks|thank you|good morning|good night)\s*[!.?]*$",
+    re.IGNORECASE
+)
 
-        raise RuntimeError(
-            "Magic Hour API key is not configured."
+DIAGRAM_INTENT = re.compile(
+    r"\b(explain|diagram|structure|process|cycle|working|"
+    r"how does|how do|parts of|labelled|labeled|flowchart|"
+    r"photosynthesis|water cycle|solar system|heart|cell|"
+    r"circuit|atom|molecule|human body)\b",
+    re.IGNORECASE
+)
+
+
+def should_make_visuals(message):
+    if NON_VISUAL_INTENT.match(message or ""):
+        return False
+    if calculate_expression((message or "").strip()) is not None:
+        return False
+    return len((message or "").split()) >= 2
+
+
+def should_generate_ai_image(message):
+    # FLUX is intentionally restricted to explicit imaginative/future requests.
+    return bool(FUTURE_INTENT.search(message or ""))
+
+
+# ============================================================
+# OPENVERSE IMAGE SEARCH
+# ============================================================
+
+def search_images(query, limit=3):
+    """Search openly licensed images. Anonymous API access is rate-limited."""
+    try:
+        response = requests.get(
+            OPENVERSE_API,
+            params={
+                "q": query[:180],
+                "page_size": min(max(int(limit), 1), 3),
+                "mature": "false",
+            },
+            headers={"User-Agent": "AlphaAI/1.0 (visual learning app)"},
+            timeout=25,
         )
+        response.raise_for_status()
+        results = response.json().get("results", [])
+        usable = []
+        for item in results:
+            image_url = item.get("thumbnail") or item.get("url")
+            if not image_url:
+                continue
+            usable.append({
+                "image_url": image_url,
+                "title": item.get("title") or "Untitled image",
+                "creator": item.get("creator") or "Creator not listed",
+                "license": item.get("license") or "Licence not listed",
+                "license_url": item.get("license_url") or "",
+                "source_url": item.get("foreign_landing_url") or "",
+            })
+        return usable[:limit]
+    except Exception as error:
+        logger.warning("Openverse search failed: %s", error)
+        return []
 
-    return {
 
-        "Authorization": (
-            f"Bearer {MAGIC_HOUR_API_KEY}"
-        ),
+def download_openverse_image(item):
+    """Download a result thumbnail for display/collage; reject non-image responses."""
+    try:
+        parsed = urlparse(item["image_url"])
+        if parsed.scheme != "https":
+            return None
 
-        "Content-Type": "application/json"
-
-    }
-
-
-def magic_request(method, endpoint, **kwargs):
-
-    response = requests.request(
-
-        method,
-
-        MAGIC_HOUR_BASE_URL + endpoint,
-
-        headers=magic_headers(),
-
-        timeout=90,
-
-        **kwargs
-
-    )
-
-    if not response.ok:
-
-        try:
-
-            error_data = response.json()
-
-            message = error_data.get(
-                "message",
-                response.text[:500]
-            )
-
-        except Exception:
-
-            message = response.text[:500]
-
-        raise RuntimeError(
-            f"Magic Hour HTTP {response.status_code}: {message}"
+        response = requests.get(
+            item["image_url"],
+            headers={"User-Agent": "AlphaAI/1.0"},
+            timeout=25,
+            stream=True,
         )
+        response.raise_for_status()
 
-    return response.json()
+        content_type = response.headers.get("Content-Type", "").lower()
+        if not content_type.startswith("image/"):
+            return None
 
+        content = response.content
+        if not content or len(content) > 12 * 1024 * 1024:
+            return None
 
-# ============================================================
-# MAGIC HOUR IMAGE UPLOAD
-# ============================================================
-
-def magic_upload_image(image_path):
-
-    if not image_path:
-
+        path = IMAGE_FOLDER / f"openverse_{uuid.uuid4().hex}.jpg"
+        with Image.open(__import__("io").BytesIO(content)) as source:
+            image = ImageOps.exif_transpose(source).convert("RGB")
+            image.thumbnail((1100, 800))
+            image.save(path, "JPEG", quality=88, optimize=True)
+        return str(path)
+    except Exception as error:
+        logger.info("Could not download an Openverse image: %s", error)
         return None
 
-    extension = Path(
-        image_path
-    ).suffix.lower().replace(".", "")
-
-    if extension not in (
-        "jpg",
-        "jpeg",
-        "png",
-        "webp"
-    ):
-
-        extension = "png"
-
-    result = magic_request(
-
-        "POST",
-
-        "/v1/files/upload-urls",
-
-        json={
-
-            "items": [
-
-                {
-
-                    "type": "image",
-
-                    "extension": extension
-
-                }
-
-            ]
-
-        }
-
-    )
-
-    items = result.get("items", [])
-
-    if not items:
-
-        raise RuntimeError(
-            "Magic Hour did not return an upload URL."
-        )
-
-    upload_url = items[0]["upload_url"]
-
-    file_path = items[0]["file_path"]
-
-    content_type = (
-
-        "image/jpeg"
-
-        if extension in ("jpg", "jpeg")
-
-        else f"image/{extension}"
-
-    )
-
-    with open(image_path, "rb") as file:
-
-        upload_response = requests.put(
-
-            upload_url,
-
-            data=file,
-
-            headers={
-
-                "Content-Type": content_type
-
-            },
-
-            timeout=120
-
-        )
-
-    upload_response.raise_for_status()
-
-    return file_path
-
 
 # ============================================================
-# CREATE MAGIC HOUR VIDEO
+# THREE-IMAGE COLLAGE
 # ============================================================
 
-def create_magic_video(
+def merge_three_images(image_paths, output_path=None):
+    """Create a labelled 3-panel collage from downloaded images."""
+    paths = [path for path in image_paths if path and Path(path).exists()]
+    if len(paths) < 2:
+        return None
 
-    prompt,
+    canvas_width, canvas_height = 1200, 470
+    panel_width = canvas_width // len(paths)
+    canvas = Image.new("RGB", (canvas_width, canvas_height), "white")
+    draw = ImageDraw.Draw(canvas)
 
-    seconds=5,
+    try:
+        font = ImageFont.truetype("DejaVuSans.ttf", 20)
+    except Exception:
+        font = ImageFont.load_default()
 
-    mode="Text to Video",
-
-    image_path=None,
-
-    resolution=None
-
-):
-
-    if not prompt or not prompt.strip():
-
-        raise RuntimeError(
-            "Please enter a video prompt."
-        )
-
-    seconds = int(seconds)
-
-    if seconds < 1 or seconds > 10:
-
-        raise RuntimeError(
-            "Choose a duration between 1 and 10 seconds."
-        )
-
-    resolution = (
-        resolution or MAGIC_HOUR_VIDEO_RESOLUTION
-    )
-
-    assets = {}
-
-    if mode == "Image to Video":
-
-        if not image_path:
-
-            raise RuntimeError(
-                "Upload an image for image-to-video generation."
-            )
-
-        uploaded_path = magic_upload_image(
-            image_path
-        )
-
-        assets["image_file_path"] = uploaded_path
-
-    payload = {
-
-        "name": "Alpha AI Video",
-
-        "end_seconds": seconds,
-
-        "model": MAGIC_HOUR_VIDEO_MODEL,
-
-        "resolution": resolution,
-
-        "audio": False,
-
-        "style": {
-
-            "prompt": prompt.strip()
-
-        }
-
-    }
-
-    if mode == "Image to Video":
-
-        payload["assets"] = assets
-
-    endpoint = (
-
-        "/v1/image-to-video"
-
-        if mode == "Image to Video"
-
-        else "/v1/text-to-video"
-
-    )
-
-    response = requests.post(
-
-        MAGIC_HOUR_BASE_URL + endpoint,
-
-        headers=magic_headers(),
-
-        json=payload,
-
-        timeout=90
-
-    )
-
-    if not response.ok:
-
+    for index, path in enumerate(paths[:3]):
         try:
-
-            error_data = response.json()
-
-            message = error_data.get(
-                "message",
-                response.text[:500]
-            )
-
+            with Image.open(path) as source:
+                image = ImageOps.fit(source.convert("RGB"), (panel_width - 16, 390))
+            x = index * panel_width + 8
+            canvas.paste(image, (x, 8))
+            draw.text((x + 4, 410), f"Image {index + 1}", fill="black", font=font)
         except Exception:
+            continue
 
-            message = response.text[:500]
-
-        raise RuntimeError(
-            f"Magic Hour HTTP {response.status_code}: {message}"
-        )
-
-    result = response.json()
-
-    project_id = (
-
-        result.get("id")
-
-        or result.get("project_id")
-
+    output_path = output_path or (
+        IMAGE_FOLDER / f"alpha_collage_{uuid.uuid4().hex}.jpg"
     )
-
-    if not project_id:
-
-        raise RuntimeError(
-            "Magic Hour did not return a project ID. "
-            "Check your Magic Hour project library before trying again."
-        )
-
-    return project_id
-
-
-# ============================================================
-# CHECK VIDEO STATUS
-# ============================================================
-
-def get_magic_video_status(project_id):
-
-    if not project_id:
-
-        raise RuntimeError(
-            "Project ID is missing."
-        )
-
-    return magic_request(
-
-        "GET",
-
-        f"/v1/video-projects/{project_id}"
-
-    )
-
-
-# ============================================================
-# DOWNLOAD COMPLETED VIDEO
-# ============================================================
-
-def download_magic_video(video_url):
-
-    if not video_url:
-
-        raise RuntimeError(
-            "Video download URL is missing."
-        )
-
-    response = requests.get(
-
-        video_url,
-
-        timeout=300,
-
-        stream=True
-
-    )
-
-    response.raise_for_status()
-
-    output_path = (
-
-        VIDEO_FOLDER
-
-        / f"alpha_video_{uuid.uuid4().hex}.mp4"
-
-    )
-
-    with open(output_path, "wb") as file:
-
-        for chunk in response.iter_content(
-
-            chunk_size=1024 * 1024
-
-        ):
-
-            if chunk:
-
-                file.write(chunk)
-
-    if (
-
-        not output_path.exists()
-
-        or output_path.stat().st_size == 0
-
-    ):
-
-        raise RuntimeError(
-            "Downloaded video file is empty."
-        )
-
+    canvas.save(output_path, "JPEG", quality=88)
     return str(output_path)
 
 
 # ============================================================
-# WAIT FOR MAGIC HOUR VIDEO
+# LOCAL EDUCATIONAL CONCEPT DIAGRAM
 # ============================================================
 
-def wait_for_magic_video(
+def generate_diagram(topic):
+    """
+    Create a simple concept-map style diagram locally.
+    It is an overview illustration, not a precise scientific schematic.
+    """
+    width, height = 1200, 720
+    image = Image.new("RGB", (width, height), "#f5f8ff")
+    draw = ImageDraw.Draw(image)
 
-    project_id,
+    try:
+        title_font = ImageFont.truetype("DejaVuSans-Bold.ttf", 42)
+        box_font = ImageFont.truetype("DejaVuSans.ttf", 25)
+        small_font = ImageFont.truetype("DejaVuSans.ttf", 19)
+    except Exception:
+        title_font = box_font = small_font = ImageFont.load_default()
 
-    max_attempts=90,
+    title = (topic or "Topic").strip()[:65]
+    draw.text((50, 35), f"{title}: concept overview", fill="#14213d", font=title_font)
 
-    interval=10
+    center = (600, 350)
+    boxes = [
+        (70, 170, 410, 315, "KEY IDEA", "What the topic means"),
+        (790, 170, 1130, 315, "STRUCTURE", "Main parts or components"),
+        (70, 470, 410, 615, "PROCESS", "How it works or changes"),
+        (790, 470, 1130, 615, "IMPORTANCE", "Why it matters"),
+    ]
 
-):
+    # Connectors behind the boxes.
+    for x1, y1, x2, y2 in [
+        (410, 242, 520, 325),
+        (790, 242, 680, 325),
+        (410, 542, 520, 390),
+        (790, 542, 680, 390),
+    ]:
+        draw.line((x1, y1, x2, y2), fill="#607d9b", width=6)
 
-    for attempt in range(max_attempts):
+    draw.rounded_rectangle(
+        (475, 275, 725, 425),
+        radius=28,
+        fill="#dceafe",
+        outline="#285a9f",
+        width=5,
+    )
+    center_text = textwrap.fill(title, width=17)
+    draw.multiline_text(
+        (600, 350),
+        center_text,
+        fill="#14213d",
+        font=box_font,
+        anchor="mm",
+        align="center",
+        spacing=8,
+    )
 
-        project = get_magic_video_status(
-            project_id
+    for x1, y1, x2, y2, heading, description in boxes:
+        draw.rounded_rectangle(
+            (x1, y1, x2, y2),
+            radius=22,
+            fill="white",
+            outline="#8aa7c7",
+            width=4,
+        )
+        draw.text((x1 + 22, y1 + 24), heading, fill="#174a7e", font=box_font)
+        draw.multiline_text(
+            (x1 + 22, y1 + 75),
+            textwrap.fill(description, width=25),
+            fill="#27364b",
+            font=small_font,
+            spacing=7,
         )
 
-        status = str(
-            project.get("status", "unknown")
-        ).lower()
+    draw.text(
+        (50, 675),
+        "General concept map only — not a labelled scientific or engineering schematic.",
+        fill="#555555",
+        font=small_font,
+    )
 
-        logger.info(
-            "Magic Hour project status: %s",
-            status
+    output_path = IMAGE_FOLDER / f"alpha_diagram_{uuid.uuid4().hex}.png"
+    image.save(output_path, "PNG")
+    return str(output_path)
+
+
+# ============================================================
+# CLOUDFLARE FLUX IMAGE GENERATION
+# ============================================================
+
+def generate_image(prompt):
+    if not CLOUDFLARE_API_TOKEN or not CLOUDFLARE_ACCOUNT_ID:
+        raise RuntimeError("Cloudflare image generation is not configured.")
+
+    endpoint = (
+        "https://api.cloudflare.com/client/v4/accounts/"
+        f"{CLOUDFLARE_ACCOUNT_ID}/ai/run/{IMAGE_MODEL}"
+    )
+
+    response = requests.post(
+        endpoint,
+        headers={
+            "Authorization": f"Bearer {CLOUDFLARE_API_TOKEN}",
+            "Content-Type": "application/json",
+        },
+        json={"prompt": prompt.strip()},
+        timeout=180,
+    )
+    response.raise_for_status()
+
+    content_type = response.headers.get("Content-Type", "").lower()
+    if "image" in content_type:
+        image_bytes = response.content
+    else:
+        result = response.json()
+        image_data = result.get("result", {}).get("image")
+        if not image_data:
+            raise RuntimeError("Cloudflare did not return an image.")
+        import base64
+        image_bytes = base64.b64decode(image_data)
+
+    output_path = IMAGE_FOLDER / f"alpha_flux_{uuid.uuid4().hex}.png"
+    output_path.write_bytes(image_bytes)
+    return str(output_path)
+
+
+# ============================================================
+# BUILD VISUAL ANSWER
+# ============================================================
+
+def build_visuals(message):
+    gallery_items = []
+    info_lines = []
+    downloaded_paths = []
+
+    if not should_make_visuals(message):
+        return gallery_items, ""
+
+    # Real, openly licensed images are the first choice.
+    results = search_images(message, limit=3)
+    for item in results:
+        local_path = download_openverse_image(item)
+        if not local_path:
+            continue
+        downloaded_paths.append(local_path)
+        caption = (
+            f"{item['title']} | Creator: {item['creator']} | "
+            f"Licence: {item['license']}"
         )
+        gallery_items.append((local_path, caption))
 
-        if status == "complete":
+        source_line = (
+            f"- {item['title']} — {item['creator']}; "
+            f"licence: {item['license']}"
+        )
+        if item["source_url"]:
+            source_line += f"; source: {item['source_url']}"
+        if item["license_url"]:
+            source_line += f"; licence details: {item['license_url']}"
+        info_lines.append(source_line)
 
-            downloads = project.get(
-                "downloads",
-                []
+    # Combine the real images into one visual when at least two are available.
+    if len(downloaded_paths) >= 2:
+        collage = merge_three_images(downloaded_paths[:3])
+        if collage:
+            gallery_items.append((collage, "Combined image collage made from the search results"))
+
+    # Add a local diagram for educational/process questions.
+    if DIAGRAM_INTENT.search(message):
+        diagram_path = generate_diagram(message)
+        gallery_items.append((diagram_path, "General concept overview diagram"))
+
+    # FLUX is deliberately reserved for futuristic/imaginary image requests.
+    if should_generate_ai_image(message):
+        try:
+            prompt = (
+                "Create a clear, high-quality conceptual illustration for this request: "
+                + message.strip()
+                + ". Do not add text, labels, logos, or watermarks."
+            )
+            flux_path = generate_image(prompt)
+            gallery_items.append((flux_path, "AI-generated conceptual illustration"))
+        except Exception as error:
+            logger.warning("Optional FLUX image was not generated: %s", error)
+            info_lines.append(
+                "AI image was skipped because image generation was unavailable."
             )
 
+    if not gallery_items:
+        info_lines.append(
+            "No suitable openly licensed images were found. "
+            "Try a more specific question."
+        )
+
+    info = "\n".join(info_lines)
+    if info:
+        info = "Image credits and source information:\n" + info
+    return gallery_items, info
+
+
+# ============================================================
+# MAGIC HOUR VIDEO GENERATION (SEPARATE FROM NORMAL CHAT)
+# ============================================================
+
+def magic_headers():
+    if not MAGIC_HOUR_API_KEY:
+        raise RuntimeError("Magic Hour API key is not configured.")
+    return {
+        "Authorization": f"Bearer {MAGIC_HOUR_API_KEY}",
+        "Content-Type": "application/json",
+    }
+
+
+def magic_request(method, endpoint, **kwargs):
+    response = requests.request(
+        method, MAGIC_HOUR_BASE_URL + endpoint,
+        headers=magic_headers(), timeout=90, **kwargs
+    )
+    if not response.ok:
+        try:
+            data = response.json()
+            message = data.get("message", response.text[:500])
+        except Exception:
+            message = response.text[:500]
+        raise RuntimeError(f"Magic Hour HTTP {response.status_code}: {message}")
+    return response.json()
+
+
+def magic_upload_image(image_path):
+    if not image_path:
+        return None
+    extension = Path(image_path).suffix.lower().replace(".", "")
+    if extension not in ("jpg", "jpeg", "png", "webp"):
+        extension = "png"
+    result = magic_request("POST", "/v1/files/upload-urls", json={
+        "items": [{"type": "image", "extension": extension}]
+    })
+    items = result.get("items", [])
+    if not items:
+        raise RuntimeError("Magic Hour did not return an upload URL.")
+    upload_url = items[0]["upload_url"]
+    file_path = items[0]["file_path"]
+    content_type = "image/jpeg" if extension in ("jpg", "jpeg") else f"image/{extension}"
+    with open(image_path, "rb") as file:
+        upload_response = requests.put(
+            upload_url, data=file, headers={"Content-Type": content_type}, timeout=120
+        )
+    upload_response.raise_for_status()
+    return file_path
+
+
+def create_magic_video(prompt, seconds=5, mode="Text to Video", image_path=None, resolution=None):
+    if not prompt or not prompt.strip():
+        raise RuntimeError("Please enter a video prompt.")
+    seconds = int(seconds)
+    if seconds < 1 or seconds > 10:
+        raise RuntimeError("Choose a duration between 1 and 10 seconds.")
+    resolution = resolution or MAGIC_HOUR_VIDEO_RESOLUTION
+    payload = {
+        "name": "Alpha AI Video",
+        "end_seconds": seconds,
+        "model": MAGIC_HOUR_VIDEO_MODEL,
+        "resolution": resolution,
+        "audio": False,
+        "style": {"prompt": prompt.strip()},
+    }
+    if mode == "Image to Video":
+        if not image_path:
+            raise RuntimeError("Upload an image for image-to-video generation.")
+        payload["assets"] = {"image_file_path": magic_upload_image(image_path)}
+        endpoint = "/v1/image-to-video"
+    else:
+        endpoint = "/v1/text-to-video"
+    result = magic_request("POST", endpoint, json=payload)
+    project_id = result.get("id") or result.get("project_id")
+    if not project_id:
+        raise RuntimeError("Magic Hour did not return a project ID. Check your project library.")
+    return project_id
+
+
+def save_video_project(owner, project_id):
+    with get_db() as db:
+        db.execute(
+            "INSERT INTO video_projects (owner, project_id) VALUES (?, ?)",
+            (owner, project_id),
+        )
+
+
+def get_magic_video_status(project_id):
+    if not project_id:
+        raise RuntimeError("Project ID is missing.")
+    return magic_request("GET", f"/v1/video-projects/{project_id}")
+
+
+def download_magic_video(video_url):
+    if not video_url:
+        raise RuntimeError("Video download URL is missing.")
+    response = requests.get(video_url, timeout=300, stream=True)
+    response.raise_for_status()
+    output_path = VIDEO_FOLDER / f"alpha_video_{uuid.uuid4().hex}.mp4"
+    with open(output_path, "wb") as file:
+        for chunk in response.iter_content(chunk_size=1024 * 1024):
+            if chunk:
+                file.write(chunk)
+    if not output_path.exists() or output_path.stat().st_size == 0:
+        raise RuntimeError("Downloaded video file is empty.")
+    return str(output_path)
+
+
+def wait_for_magic_video(project_id, max_attempts=90, interval=10):
+    for _ in range(max_attempts):
+        project = get_magic_video_status(project_id)
+        status = str(project.get("status", "unknown")).lower()
+        logger.info("Magic Hour project status: %s", status)
+        if status in ("complete", "completed"):
+            downloads = project.get("downloads", [])
             if not downloads:
-
-                raise RuntimeError(
-                    "Video completed but no download was returned."
-                )
-
-            video_url = downloads[0].get("url")
-
-            video_path = download_magic_video(
-                video_url
-            )
-
-            return video_path
-
-        if status in ("error", "canceled"):
-
-            raise RuntimeError(
-                f"Video generation ended: {status}. "
-                f"{project.get('error', '')}"
-            )
-
+                raise RuntimeError("Video completed but no download was returned.")
+            return download_magic_video(downloads[0].get("url"))
+        if status in ("error", "canceled", "cancelled", "failed"):
+            raise RuntimeError(f"Video generation ended: {status}. {project.get('error', '')}")
         time.sleep(interval)
-
     raise TimeoutError(
-        "Video is still rendering. Use the Recover Video tab "
-        "with your saved Project ID."
+        f"Video is still rendering. Recover it later with Project ID: {project_id}"
     )
 
 
-# ============================================================
-# VIDEO GENERATOR TAB
-# ============================================================
-
-def generate_video(
-
-    prompt,
-
-    seconds,
-
-    mode,
-
-    image_path,
-
-    resolution,
-
-    owner
-
-):
-
+def generate_video(prompt, seconds, mode, image_path, resolution, owner):
     project_id = None
-
     try:
-
-        yield (
-
-            "Submitting your video request...",
-
-            None,
-
-            None,
-
-            ""
-
-        )
-
-        project_id = create_magic_video(
-
-            prompt,
-
-            seconds,
-
-            mode,
-
-            image_path,
-
-            resolution
-
-        )
-
-        save_video_project(
-            owner,
-            project_id
-        )
-
-        yield (
-
-            "Magic Hour accepted your request. "
-            "Alpha is waiting for the finished MP4...",
-
-            None,
-
-            None,
-
-            project_id
-
-        )
-
-        video_path = wait_for_magic_video(
-            project_id
-        )
-
-        yield (
-
-            "Your video is ready!",
-
-            video_path,
-
-            video_path,
-
-            project_id
-
-        )
-
+        yield "Submitting your video request...", None, None, ""
+        project_id = create_magic_video(prompt, seconds, mode, image_path, resolution)
+        save_video_project(owner, project_id)
+        yield "Magic Hour accepted your request. Waiting for the finished MP4...", None, None, project_id
+        video_path = wait_for_magic_video(project_id)
+        yield "Your video is ready!", video_path, video_path, project_id
     except TimeoutError as error:
-
-        yield (
-
-            f"{error}\nProject ID: {project_id}",
-
-            None,
-
-            None,
-
-            project_id or ""
-
-        )
-
+        yield str(error), None, None, project_id or ""
     except Exception as error:
+        logger.exception("Video generation failed")
+        yield f"Video generation failed: {error}", None, None, project_id or ""
 
-        logger.exception(
-            "Video generation failed"
-        )
-
-        yield (
-
-            f"Video generation failed: {error}",
-
-            None,
-
-            None,
-
-            project_id or ""
-
-        )
-
-
-# ============================================================
-# RECOVER EXISTING VIDEO
-# ============================================================
 
 def recover_video(project_id):
-
     try:
-
         if not project_id or not project_id.strip():
-
-            raise RuntimeError(
-                "Enter your existing Magic Hour project ID."
-            )
-
-        project = get_magic_video_status(
-            project_id.strip()
-        )
-
-        status = str(
-            project.get("status", "unknown")
-        ).lower()
-
-        if status == "complete":
-
-            downloads = project.get(
-                "downloads",
-                []
-            )
-
+            raise RuntimeError("Enter your existing Magic Hour project ID.")
+        project = get_magic_video_status(project_id.strip())
+        status = str(project.get("status", "unknown")).lower()
+        if status in ("complete", "completed"):
+            downloads = project.get("downloads", [])
             if not downloads:
-
-                raise RuntimeError(
-                    "Video is complete but no download is available."
-                )
-
-            video_path = download_magic_video(
-                downloads[0].get("url")
-            )
-
-            return (
-
-                "Video recovered successfully!",
-
-                video_path,
-
-                video_path
-
-            )
-
-        if status in (
-            "queued",
-            "rendering",
-            "draft"
-        ):
-
-            return (
-
-                f"Video is still processing. Status: {status}. "
-                "Try again later using the same Project ID.",
-
-                None,
-
-                None
-
-            )
-
-        return (
-
-            f"Project status: {status}. "
-            f"Details: {project.get('error', '')}",
-
-            None,
-
-            None
-
-        )
-
+                raise RuntimeError("Video is complete but no download is available.")
+            path = download_magic_video(downloads[0].get("url"))
+            return "Video recovered successfully!", path, path
+        if status in ("queued", "rendering", "draft", "processing", "pending"):
+            return f"Video is still processing. Status: {status}. Try again later with the same Project ID.", None, None
+        return f"Project status: {status}. Details: {project.get('error', '')}", None, None
     except Exception as error:
-
-        return (
-
-            f"Could not recover video: {error}",
-
-            None,
-
-            None
-
-        )
+        return f"Could not recover video: {error}", None, None
 
 
-# ============================================================
-# ESTIMATE MAGIC HOUR CREDITS
-# ============================================================
-
-def estimate_magic_video(
-
-    seconds,
-
-    mode,
-
-    resolution
-
-):
-
+def estimate_magic_video(seconds, mode, resolution):
     try:
-
-        tool = (
-
-            "image-to-video"
-
-            if mode == "Image to Video"
-
-            else "text-to-video"
-
-        )
-
-        result = magic_request(
-
-            "GET",
-
-            "/v1/estimate/video",
-
-            params={
-
-                "tool": tool,
-
-                "model": MAGIC_HOUR_VIDEO_MODEL,
-
-                "resolution": resolution,
-
-                "end_seconds": int(seconds),
-
-                "audio": False
-
-            }
-
-        )
-
-        credits = result.get(
-            "estimated_credits"
-        )
-
-        if credits is None:
-
-            return f"Estimate response: {result}"
-
-        return (
-            f"Estimated cost: {credits} credits. "
-            "Check your available balance before generating."
-        )
-
+        tool = "image-to-video" if mode == "Image to Video" else "text-to-video"
+        result = magic_request("GET", "/v1/estimate/video", params={
+            "tool": tool, "model": MAGIC_HOUR_VIDEO_MODEL,
+            "resolution": resolution, "end_seconds": int(seconds), "audio": False,
+        })
+        credits = result.get("estimated_credits")
+        return f"Estimated cost: {credits} credits. Check your balance before generating." if credits is not None else f"Estimate response: {result}"
     except Exception as error:
-
         return f"Could not estimate credits: {error}"
 
 
-# ============================================================
-# MAGIC HOUR ACCOUNT
-# ============================================================
-
 def check_magic_account():
-
     try:
-
-        result = magic_request(
-            "GET",
-            "/v1/account"
-        )
-
-        return str(result)
-
+        return str(magic_request("GET", "/v1/account"))
     except Exception as error:
-
         return f"Could not check account: {error}"
 
 
 # ============================================================
-# CLOUDFLARE IMAGE GENERATION
-# ============================================================
-
-def generate_image(prompt):
-
-    if not CLOUDFLARE_API_TOKEN:
-
-        raise gr.Error(
-            "Cloudflare API token is missing."
-        )
-
-    if not CLOUDFLARE_ACCOUNT_ID:
-
-        raise gr.Error(
-            "Cloudflare account ID is missing."
-        )
-
-    if not prompt or not prompt.strip():
-
-        raise gr.Error(
-            "Please enter an image prompt."
-        )
-
-    endpoint = (
-
-        "https://api.cloudflare.com/client/v4/accounts/"
-
-        f"{CLOUDFLARE_ACCOUNT_ID}/ai/run/{IMAGE_MODEL}"
-
-    )
-
-    try:
-
-        response = requests.post(
-
-            endpoint,
-
-            headers={
-
-                "Authorization": (
-                    f"Bearer {CLOUDFLARE_API_TOKEN}"
-                ),
-
-                "Content-Type": "application/json"
-
-            },
-
-            json={
-
-                "prompt": prompt.strip()
-
-            },
-
-            timeout=180
-
-        )
-
-        response.raise_for_status()
-
-        if "image" in response.headers.get(
-            "Content-Type", ""
-        ).lower():
-
-            image_bytes = response.content
-
-        else:
-
-            result = response.json()
-
-            image_data = result.get(
-                "result", {}
-            ).get("image")
-
-            if not image_data:
-
-                raise RuntimeError(
-                    "No image returned by Cloudflare."
-                )
-
-            image_bytes = base64.b64decode(
-                image_data
-            )
-
-        output_path = (
-
-            Path(tempfile.gettempdir())
-
-            / f"alpha_image_{uuid.uuid4().hex}.png"
-
-        )
-
-        output_path.write_bytes(
-            image_bytes
-        )
-
-        return str(output_path)
-
-    except Exception as error:
-
-        logger.exception(
-            "Image generation failed"
-        )
-
-        raise gr.Error(
-            f"Image generation failed: {error}"
-        )
-
-
-# ============================================================
 # MAIN CHAT
-# VIDEO GENERATION IS INTEGRATED HERE
 # ============================================================
 
-def chat_function(
-
-    message,
-
-    history,
-
-    owner,
-
-    conversation_id
-
-):
-
+def chat_function(message, history, owner, conversation_id):
     history = history or []
 
     if not message or not message.strip():
-
-        yield (
-
-            history,
-
-            "",
-
-            conversation_id,
-
-            None,
-
-            None,
-
-            "Enter a message first."
-
-        )
-
+        yield history, "", conversation_id, [], "Enter a message first."
         return
 
     if not conversation_id:
+        conversation_id = create_conversation(owner)
 
-        conversation_id = create_conversation(
-            owner
-        )
+    previous_messages = load_messages(conversation_id)
+    save_message(conversation_id, "user", message)
 
-    previous_messages = load_messages(
-        conversation_id
-    )
+    history.append({"role": "user", "content": message})
 
-    save_message(
-        conversation_id,
-        "user",
-        message
-    )
+    answer = generate_chat_response(previous_messages, message)
+    save_message(conversation_id, "assistant", answer)
+    history.append({"role": "assistant", "content": answer})
 
-    history.append({
+    visual_status = "Finding relevant visuals..."
+    yield history, "", conversation_id, [], visual_status
 
-        "role": "user",
-
-        "content": message
-
-    })
-
-    # --------------------------------------------------------
-    # VIDEO REQUEST ROUTING
-    # --------------------------------------------------------
-
-    if is_video_request(message):
-
-        if not MAGIC_HOUR_API_KEY:
-
-            answer = (
-                "Video generation is not configured. "
-                "The Magic Hour API key is missing."
-            )
-
-            save_message(
-                conversation_id,
-                "assistant",
-                answer
-            )
-
-            history.append({
-
-                "role": "assistant",
-
-                "content": answer
-
-            })
-
-            yield (
-
-                history,
-
-                "",
-
-                conversation_id,
-
-                None,
-
-                None,
-
-                answer
-
-            )
-
-            return
-
-        project_id = None
-
+    try:
+        gallery_items, source_info = build_visuals(message)
+        if source_info:
+            visual_status = source_info
+        elif gallery_items:
+            visual_status = "Visuals are ready."
+        else:
+            visual_status = "No extra visuals were needed for this message."
+        yield history, "", conversation_id, gallery_items, visual_status
+    except Exception as error:
+        logger.exception("Visual generation failed")
         yield (
-
             history,
-
             "",
-
             conversation_id,
-
-            None,
-
-            None,
-
-            "Alpha is submitting your video request..."
-
+            [],
+            f"The text answer is ready, but visuals could not be prepared: {error}",
         )
-
-        try:
-
-            project_id = create_magic_video(
-
-                prompt=message,
-
-                seconds=5,
-
-                mode="Text to Video",
-
-                image_path=None,
-
-                resolution=MAGIC_HOUR_VIDEO_RESOLUTION
-
-            )
-
-            save_video_project(
-                owner,
-                project_id
-            )
-
-            yield (
-
-                history,
-
-                "",
-
-                conversation_id,
-
-                None,
-
-                None,
-
-                "Magic Hour accepted the request. "
-                "Alpha is waiting for your finished video..."
-
-            )
-
-            video_path = wait_for_magic_video(
-
-                project_id,
-
-                max_attempts=90,
-
-                interval=10
-
-            )
-
-            answer = (
-                "Your video has been generated successfully! "
-                "It is displayed below. You can download it."
-            )
-
-            save_message(
-                conversation_id,
-                "assistant",
-                answer
-            )
-
-            history.append({
-
-                "role": "assistant",
-
-                "content": answer
-
-            })
-
-            yield (
-
-                history,
-
-                "",
-
-                conversation_id,
-
-                video_path,
-
-                video_path,
-
-                "Video generation completed successfully."
-
-            )
-
-            return
-
-        except TimeoutError:
-
-            answer = (
-                "Your video is still rendering. "
-                "Alpha has not submitted another request. "
-                "Use the Recover Video tab with your existing Project ID."
-            )
-
-            save_message(
-                conversation_id,
-                "assistant",
-                answer
-            )
-
-            history.append({
-
-                "role": "assistant",
-
-                "content": answer
-
-            })
-
-            yield (
-
-                history,
-
-                "",
-
-                conversation_id,
-
-                None,
-
-                None,
-
-                f"{answer}\nProject ID: {project_id}"
-
-            )
-
-            return
-
-        except Exception as error:
-
-            logger.exception(
-                "Chat video generation failed"
-            )
-
-            answer = (
-                "Alpha could not retrieve your video. "
-                "Check the Magic Hour project status before "
-                "submitting another generation request."
-            )
-
-            save_message(
-                conversation_id,
-                "assistant",
-                answer
-            )
-
-            history.append({
-
-                "role": "assistant",
-
-                "content": answer
-
-            })
-
-            yield (
-
-                history,
-
-                "",
-
-                conversation_id,
-
-                None,
-
-                None,
-
-                f"{answer}\nDetails: {error}\n"
-                f"Project ID: {project_id or 'Not received'}"
-
-            )
-
-            return
-
-    # --------------------------------------------------------
-    # NORMAL GEMINI CHAT
-    # --------------------------------------------------------
-
-    answer = generate_chat_response(
-
-        previous_messages,
-
-        message
-
-    )
-
-    save_message(
-
-        conversation_id,
-
-        "assistant",
-
-        answer
-
-    )
-
-    history.append({
-
-        "role": "assistant",
-
-        "content": answer
-
-    })
-
-    yield (
-
-        history,
-
-        "",
-
-        conversation_id,
-
-        None,
-
-        None,
-
-        ""
-
-    )
 
 
 # ============================================================
@@ -1744,109 +852,46 @@ def chat_function(
 # ============================================================
 
 def refresh_conversations(owner):
-
-    return gr.update(
-        choices=get_conversations(owner)
-    )
+    return gr.update(choices=get_conversations(owner))
 
 
 def new_chat(owner):
-
-    conversation_id = create_conversation(
-        owner
-    )
-
+    conversation_id = create_conversation(owner)
     return (
-
         [],
-
         conversation_id,
-
-        gr.update(
-
-            choices=get_conversations(owner),
-
-            value=conversation_id
-
-        )
-
+        gr.update(choices=get_conversations(owner), value=conversation_id),
+        [],
+        "",
     )
 
 
 def select_chat(conversation_id):
-
     if not conversation_id:
-
-        return [], conversation_id
-
-    return (
-
-        load_messages(conversation_id),
-
-        conversation_id
-
+        return [], conversation_id, [], ""
+    # Visual files are not persisted in SQLite; old chat text is restored.
+    return load_messages(conversation_id), conversation_id, [], (
+        "Previous text conversation restored. Images are generated again "
+        "when you ask a new question."
     )
 
 
-def rename_chat(
-
-    conversation_id,
-
-    new_title,
-
-    owner
-
-):
-
+def rename_chat(conversation_id, new_title, owner):
     if not conversation_id:
-
         return gr.update()
-
-    rename_conversation(
-
-        conversation_id,
-
-        new_title
-
-    )
-
-    return gr.update(
-
-        choices=get_conversations(owner),
-
-        value=conversation_id
-
-    )
+    rename_conversation(conversation_id, new_title)
+    return gr.update(choices=get_conversations(owner), value=conversation_id)
 
 
-def remove_chat(
-
-    conversation_id,
-
-    owner
-
-):
-
+def remove_chat(conversation_id, owner):
     if conversation_id:
-
-        delete_conversation(
-            conversation_id
-        )
-
+        delete_conversation(conversation_id)
     return (
-
         [],
-
         None,
-
-        gr.update(
-
-            choices=get_conversations(owner),
-
-            value=None
-
-        )
-
+        gr.update(choices=get_conversations(owner), value=None),
+        [],
+        "",
     )
 
 
@@ -1855,47 +900,26 @@ def remove_chat(
 # ============================================================
 
 CUSTOM_CSS = """
-
 .gradio-container {
-
     max-width: 1250px !important;
-
     margin: auto !important;
-
 }
-
 #alpha-title {
-
     text-align: center;
-
     font-size: 42px;
-
     font-weight: 800;
-
 }
-
 #alpha-subtitle {
-
     text-align: center;
-
     font-size: 17px;
-
     opacity: 0.8;
-
 }
-
 #chatbot {
-
     border-radius: 16px;
-
 }
-
 button {
-
     border-radius: 10px !important;
-
 }
-
 """
 
 
@@ -1904,632 +928,227 @@ button {
 # ============================================================
 
 with gr.Blocks(
-
     title="Alpha AI - Think Beyond Limits",
-
     theme=gr.themes.Soft(),
-
-    css=CUSTOM_CSS
-
+    css=CUSTOM_CSS,
 ) as demo:
 
-    owner_state = gr.State(
-        value=str(uuid.uuid4())
-    )
+    owner_state = gr.State(value=str(uuid.uuid4()))
+    conversation_state = gr.State(value=None)
 
-    conversation_state = gr.State(
-        value=None
-    )
-
-    gr.Markdown(
-
-        "# ALPHA AI",
-
-        elem_id="alpha-title"
-
-    )
-
-    gr.Markdown(
-
-        "### THINK BEYOND LIMITS",
-
-        elem_id="alpha-subtitle"
-
-    )
+    gr.Markdown("# ALPHA AI", elem_id="alpha-title")
+    gr.Markdown("### THINK BEYOND LIMITS", elem_id="alpha-subtitle")
 
     with gr.Tabs():
 
-        # ====================================================
-        # AI CHAT
-        # ====================================================
-
         with gr.Tab("AI Chat"):
-
             chatbot = gr.Chatbot(
-
                 label="Alpha Conversation",
-
                 height=520,
-
-                elem_id="chatbot"
-
+                elem_id="chatbot",
+                type="messages",
             )
 
             message_box = gr.Textbox(
-
                 label="Message Alpha AI",
-
-                placeholder=(
-                    "Ask Alpha anything or request a video..."
-                ),
-
-                lines=2
-
+                placeholder="Ask Alpha anything...",
+                lines=2,
             )
 
             with gr.Row():
+                send_button = gr.Button("Send", variant="primary")
+                clear_button = gr.Button("New Chat")
 
-                send_button = gr.Button(
-
-                    "Send",
-
-                    variant="primary"
-
-                )
-
-                clear_button = gr.Button(
-                    "New Chat"
-                )
-
-            # VIDEO OUTPUT IN MAIN CHAT
-
-            chat_video_status = gr.Textbox(
-
-                label="Alpha Video Status",
-
-                lines=3,
-
-                interactive=False
-
+            visual_gallery = gr.Gallery(
+                label="Images and Educational Visuals",
+                columns=2,
+                height="auto",
+                object_fit="contain",
+                allow_preview=True,
             )
 
-            chat_video = gr.Video(
-
-                label="Your Generated Video"
-
+            visual_status = gr.Textbox(
+                label="Image credits and visual status",
+                lines=5,
+                interactive=False,
             )
-
-            chat_video_download = gr.File(
-
-                label="Download Your Video"
-
-            )
-
-            # CHAT HISTORY
 
             with gr.Row():
-
                 conversation_dropdown = gr.Dropdown(
-
                     label="Chat History",
-
                     choices=[],
-
-                    interactive=True
-
+                    interactive=True,
                 )
-
-                refresh_button = gr.Button(
-                    "Refresh History"
-                )
+                refresh_button = gr.Button("Refresh History")
 
             with gr.Row():
-
-                rename_box = gr.Textbox(
-                    label="New chat title"
-                )
-
-                rename_button = gr.Button(
-                    "Rename Chat"
-                )
-
-                delete_button = gr.Button(
-
-                    "Delete Chat",
-
-                    variant="stop"
-
-                )
+                rename_box = gr.Textbox(label="New chat title")
+                rename_button = gr.Button("Rename Chat")
+                delete_button = gr.Button("Delete Chat", variant="stop")
 
             chat_inputs = [
-
                 message_box,
-
                 chatbot,
-
                 owner_state,
-
-                conversation_state
-
-            ]
-
-            chat_outputs = [
-
-                chatbot,
-
-                message_box,
-
                 conversation_state,
-
-                chat_video,
-
-                chat_video_download,
-
-                chat_video_status
-
+            ]
+            chat_outputs = [
+                chatbot,
+                message_box,
+                conversation_state,
+                visual_gallery,
+                visual_status,
             ]
 
             send_button.click(
-
                 chat_function,
-
                 inputs=chat_inputs,
-
                 outputs=chat_outputs,
-
                 concurrency_limit=1,
-
-                concurrency_id="alpha_video"
-
+                concurrency_id="alpha_chat",
             )
-
             message_box.submit(
-
                 chat_function,
-
                 inputs=chat_inputs,
-
                 outputs=chat_outputs,
-
                 concurrency_limit=1,
-
-                concurrency_id="alpha_video"
-
+                concurrency_id="alpha_chat",
             )
 
             clear_button.click(
-
                 new_chat,
-
                 inputs=[owner_state],
-
                 outputs=[
-
                     chatbot,
-
                     conversation_state,
-
-                    conversation_dropdown
-
-                ]
-
+                    conversation_dropdown,
+                    visual_gallery,
+                    visual_status,
+                ],
             )
 
             refresh_button.click(
-
                 refresh_conversations,
-
                 inputs=[owner_state],
-
-                outputs=[conversation_dropdown]
-
+                outputs=[conversation_dropdown],
             )
 
             conversation_dropdown.change(
-
                 select_chat,
-
                 inputs=[conversation_dropdown],
-
                 outputs=[
-
                     chatbot,
-
-                    conversation_state
-
-                ]
-
+                    conversation_state,
+                    visual_gallery,
+                    visual_status,
+                ],
             )
 
             rename_button.click(
-
                 rename_chat,
-
-                inputs=[
-
-                    conversation_state,
-
-                    rename_box,
-
-                    owner_state
-
-                ],
-
-                outputs=[conversation_dropdown]
-
+                inputs=[conversation_state, rename_box, owner_state],
+                outputs=[conversation_dropdown],
             )
 
             delete_button.click(
-
                 remove_chat,
-
-                inputs=[
-
-                    conversation_state,
-
-                    owner_state
-
-                ],
-
+                inputs=[conversation_state, owner_state],
                 outputs=[
-
                     chatbot,
-
                     conversation_state,
-
-                    conversation_dropdown
-
-                ]
-
+                    conversation_dropdown,
+                    visual_gallery,
+                    visual_status,
+                ],
             )
-
-        # ====================================================
-        # IMAGE GENERATOR
-        # ====================================================
 
         with gr.Tab("AI Image Generator"):
-
-            gr.Markdown(
-                "## Create Images with Alpha AI"
-            )
+            gr.Markdown("## Create Images with Alpha AI")
 
             image_prompt = gr.Textbox(
-
                 label="Image Prompt",
-
                 placeholder="Describe the image you want...",
-
-                lines=4
-
+                lines=4,
             )
+            image_button = gr.Button("Generate Image", variant="primary")
+            generated_image = gr.Image(label="Generated Image", type="filepath")
+            image_download = gr.File(label="Download Image")
 
-            image_button = gr.Button(
-
-                "Generate Image",
-
-                variant="primary"
-
-            )
-
-            generated_image = gr.Image(
-
-                label="Generated Image",
-
-                type="filepath"
-
-            )
-
-            image_download = gr.File(
-                label="Download Image"
-            )
-
-            def create_image(prompt):
-
+            def create_image_tab(prompt):
                 path = generate_image(prompt)
-
                 return path, path
 
             image_button.click(
-
-                create_image,
-
+                create_image_tab,
                 inputs=[image_prompt],
-
-                outputs=[
-
-                    generated_image,
-
-                    image_download
-
-                ]
-
+                outputs=[generated_image, image_download],
             )
-
-        # ====================================================
-        # VIDEO GENERATOR
-        # ====================================================
 
         with gr.Tab("AI Video Generator"):
-
-            gr.Markdown(
-                "## Magic Hour Video Generation"
-            )
-
-            gr.Markdown(
-                "You can also generate videos directly from AI Chat."
-            )
-
+            gr.Markdown("## Magic Hour Video Generation")
+            gr.Markdown("Generate a video here. Normal AI Chat questions will not start video generation.")
             video_mode = gr.Radio(
-
-                choices=[
-
-                    "Text to Video",
-
-                    "Image to Video"
-
-                ],
-
-                value="Text to Video",
-
-                label="Generation Mode"
-
+                choices=["Text to Video", "Image to Video"],
+                value="Text to Video", label="Generation Mode"
             )
-
             video_prompt = gr.Textbox(
-
                 label="Video Prompt",
-
-                placeholder=(
-                    "A realistic animation of Jupiter rotating in space..."
-                ),
-
-                lines=4
-
-            )
-
-            video_image = gr.Image(
-
-                label="Starting Image",
-
-                type="filepath"
-
-            )
-
-            video_duration = gr.Slider(
-
-                minimum=1,
-
-                maximum=10,
-
-                value=5,
-
-                step=1,
-
-                label="Video Duration"
-
-            )
-
-            video_resolution = gr.Dropdown(
-
-                choices=["480p"],
-
-                value="480p",
-
-                label="Resolution"
-
-            )
-
-            estimate_button = gr.Button(
-                "Estimate Credits"
-            )
-
-            estimate_output = gr.Textbox(
-
-                label="Estimated Cost",
-
-                interactive=False
-
-            )
-
-            account_button = gr.Button(
-                "Check Magic Hour Credits"
-            )
-
-            account_output = gr.Textbox(
-
-                label="Magic Hour Account",
-
-                interactive=False
-
-            )
-
-            generate_video_button = gr.Button(
-
-                "Generate Video",
-
-                variant="primary"
-
-            )
-
-            video_status = gr.Textbox(
-
-                label="Generation Status",
-
+                placeholder="A realistic animation of Jupiter rotating in space...",
                 lines=4,
-
-                interactive=False
-
             )
-
-            project_id_output = gr.Textbox(
-
-                label="Project ID (for recovery)",
-
-                interactive=False
-
+            video_image = gr.Image(label="Starting Image", type="filepath")
+            video_duration = gr.Slider(
+                minimum=1, maximum=10, value=5, step=1, label="Video Duration (seconds)"
             )
-
-            generated_video = gr.Video(
-
-                label="Your Generated Video"
-
+            video_resolution = gr.Dropdown(
+                choices=["480p"], value="480p", label="Resolution"
             )
-
-            video_download = gr.File(
-
-                label="Download Your Video"
-
-            )
+            with gr.Row():
+                estimate_button = gr.Button("Estimate Credits")
+                account_button = gr.Button("Check Magic Hour Account")
+            estimate_output = gr.Textbox(label="Estimated Cost", interactive=False)
+            account_output = gr.Textbox(label="Magic Hour Account", interactive=False)
+            generate_video_button = gr.Button("Generate Video", variant="primary")
+            video_status = gr.Textbox(label="Generation Status", lines=4, interactive=False)
+            project_id_output = gr.Textbox(label="Project ID (for recovery)", interactive=False)
+            generated_video = gr.Video(label="Your Generated Video")
+            video_download = gr.File(label="Download Your Video")
 
             estimate_button.click(
-
                 estimate_magic_video,
-
-                inputs=[
-
-                    video_duration,
-
-                    video_mode,
-
-                    video_resolution
-
-                ],
-
-                outputs=[estimate_output]
-
+                inputs=[video_duration, video_mode, video_resolution],
+                outputs=[estimate_output],
             )
-
-            account_button.click(
-
-                check_magic_account,
-
-                inputs=[],
-
-                outputs=[account_output]
-
-            )
-
+            account_button.click(check_magic_account, inputs=[], outputs=[account_output])
             generate_video_button.click(
-
                 generate_video,
-
-                inputs=[
-
-                    video_prompt,
-
-                    video_duration,
-
-                    video_mode,
-
-                    video_image,
-
-                    video_resolution,
-
-                    owner_state
-
-                ],
-
-                outputs=[
-
-                    video_status,
-
-                    generated_video,
-
-                    video_download,
-
-                    project_id_output
-
-                ],
-
+                inputs=[video_prompt, video_duration, video_mode, video_image, video_resolution, owner_state],
+                outputs=[video_status, generated_video, video_download, project_id_output],
                 concurrency_limit=1,
-
-                concurrency_id="alpha_video"
-
+                concurrency_id="alpha_video",
             )
-
-        # ====================================================
-        # RECOVER VIDEO
-        # ====================================================
 
         with gr.Tab("Recover Video"):
-
             gr.Markdown(
-                """
-                ## Recover an Existing Video
-
-                Enter the original Magic Hour Project ID.
-
-                This checks the existing project.
-                It does not create another video.
-                """
+                "## Recover an Existing Video\n\nEnter the original Magic Hour Project ID. "
+                "This checks the existing project and does not create another video."
             )
-
             recovery_project_id = gr.Textbox(
-
-                label="Existing Magic Hour Project ID",
-
-                placeholder="Enter your project ID..."
-
+                label="Existing Magic Hour Project ID", placeholder="Enter your project ID..."
             )
-
-            recover_button = gr.Button(
-
-                "Check and Recover Video",
-
-                variant="primary"
-
-            )
-
-            recovery_status = gr.Textbox(
-
-                label="Recovery Status",
-
-                lines=4,
-
-                interactive=False
-
-            )
-
-            recovered_video = gr.Video(
-
-                label="Recovered Video"
-
-            )
-
-            recovered_download = gr.File(
-
-                label="Download Recovered Video"
-
-            )
-
+            recover_button = gr.Button("Check and Recover Video", variant="primary")
+            recovery_status = gr.Textbox(label="Recovery Status", lines=4, interactive=False)
+            recovered_video = gr.Video(label="Recovered Video")
+            recovered_download = gr.File(label="Download Recovered Video")
             recover_button.click(
-
                 recover_video,
-
                 inputs=[recovery_project_id],
-
-                outputs=[
-
-                    recovery_status,
-
-                    recovered_video,
-
-                    recovered_download
-
-                ],
-
+                outputs=[recovery_status, recovered_video, recovered_download],
                 concurrency_limit=1,
-
-                concurrency_id="alpha_video"
-
+                concurrency_id="alpha_video",
             )
-
-        # ====================================================
-        # ABOUT
-        # ====================================================
 
         with gr.Tab("About Alpha"):
-
             gr.Markdown(
                 """
                 # About Alpha AI
@@ -2537,20 +1156,26 @@ with gr.Blocks(
                 **Alpha AI — Think Beyond Limits**
 
                 Alpha AI supports:
-
                 - General AI conversations
                 - Learning and education
                 - Mathematics and science
-                - Image generation
-                - Video generation
+                - Openly licensed image search
+                - Locally generated concept diagrams
+                - Image collages made from search results
+                - Selective AI-generated illustrations
+                - Magic Hour text-to-video and image-to-video generation
+                - Video project recovery and credit estimation
 
                 **Powered by:**
-
                 - Google Gemini
-                - Cloudflare Workers AI
-                - Magic Hour
+                - Openverse
+                - Python and Pillow
+                - Cloudflare Workers AI (optional image generation)
+                - Magic Hour (video generation)
 
-                Alpha AI is continuously being developed.
+                Openverse images retain their individual creator and licence
+                information. Diagrams are general concept maps unless stated
+                otherwise; they are not precision scientific schematics.
                 """
             )
 
@@ -2560,19 +1185,9 @@ with gr.Blocks(
 # ============================================================
 
 if __name__ == "__main__":
-
-    demo.queue(
-
-        default_concurrency_limit=2
-
-    )
-
+    demo.queue(default_concurrency_limit=2)
     demo.launch(
-
         server_name="0.0.0.0",
-
         server_port=PORT,
-
-        show_error=True
-
+        show_error=True,
     )
