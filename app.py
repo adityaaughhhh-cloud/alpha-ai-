@@ -8,6 +8,7 @@ import sqlite3
 import logging
 import tempfile
 import textwrap
+import io
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -21,7 +22,7 @@ from google.genai import types
 # ============================================================
 # ALPHA AI
 # THINK BEYOND LIMITS
-# Visual answers: Openverse + local diagrams + optional FLUX
+# ChatGPT-style visual answers with inline images
 # ============================================================
 
 logging.basicConfig(level=logging.INFO)
@@ -30,10 +31,7 @@ logger = logging.getLogger("alpha_ai")
 APP_NAME = "Alpha AI"
 PORT = int(os.getenv("PORT", "10000"))
 
-# ============================================================
-# ENVIRONMENT VARIABLES
-# ============================================================
-
+# Environment variables
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
 GEMINI_BACKUP_MODEL = os.getenv(
@@ -46,7 +44,7 @@ IMAGE_MODEL = os.getenv(
     "IMAGE_MODEL", "@cf/black-forest-labs/flux-1-schnell"
 )
 
-# Magic Hour video generation remains available in its own tab.
+# Magic Hour remains available only in its dedicated video tab.
 MAGIC_HOUR_API_KEY = os.getenv("MAGIC_HOUR_API_KEY", "")
 MAGIC_HOUR_BASE_URL = "https://api.magichour.ai"
 MAGIC_HOUR_VIDEO_MODEL = os.getenv("MAGIC_HOUR_VIDEO_MODEL", "ltx-2.5")
@@ -147,6 +145,8 @@ def load_messages(conversation_id):
                WHERE conversation_id = ? ORDER BY id""",
             (conversation_id,)
         ).fetchall()
+    # The database stores text. Inline images are fetched again on a new turn;
+    # old text conversations remain available and are not lost.
     return [{"role": row["role"], "content": row["content"]} for row in rows]
 
 
@@ -199,7 +199,10 @@ def calculate_expression(expression):
                 right = evaluate(node.right)
                 if operator_type == ast.Pow and abs(right) > 100:
                     raise ValueError("Exponent too large")
-                return ALLOWED_OPERATORS[operator_type](left, right)
+                result = ALLOWED_OPERATORS[operator_type](left, right)
+                if isinstance(result, complex):
+                    raise ValueError("Complex results are not supported")
+                return result
             if isinstance(node, ast.UnaryOp):
                 operator_type = type(node.op)
                 if operator_type not in ALLOWED_OPERATORS:
@@ -220,7 +223,7 @@ def calculate_expression(expression):
 # ============================================================
 
 def stream_chat_response(history, message):
-    """Stream Gemini output so the user sees the answer as it is generated."""
+    """Stream Gemini output so the first text appears without waiting for visuals."""
     if not gemini_client:
         yield "Gemini API key is not configured."
         return
@@ -231,17 +234,43 @@ def stream_chat_response(history, message):
         return
 
     contents = []
-    # A shorter context reduces request size and latency while retaining recent context.
     for item in history[-8:]:
-        if item["role"] == "user":
-            contents.append(types.Content(role="user", parts=[types.Part(text=item["content"])]))
-        elif item["role"] == "assistant":
-            contents.append(types.Content(role="model", parts=[types.Part(text=item["content"])]))
-    contents.append(types.Content(role="user", parts=[types.Part(text=message)]))
+        if item.get("role") == "user":
+            contents.append(
+                types.Content(
+                    role="user",
+                    parts=[types.Part(text=str(item.get("content", "")))]
+                )
+            )
+        elif item.get("role") == "assistant":
+            old_content = item.get("content", "")
+            if isinstance(old_content, str):
+                contents.append(
+                    types.Content(
+                        role="model",
+                        parts=[types.Part(text=old_content)]
+                    )
+                )
+    contents.append(
+        types.Content(role="user", parts=[types.Part(text=message)])
+    )
+
+    visual_request = should_make_visuals(message)
+    instruction = (
+        "Answer clearly and accurately. For educational topics, organize "
+        "the explanation into several short, meaningful paragraphs. "
+        "Introduce the subject first, then explain its important features, "
+        "and finish with useful context. Do not claim to have displayed "
+        "images; the application inserts separately sourced images."
+    ) if visual_request else (
+        "Answer clearly, accurately, and directly. Use an appropriate level "
+        "of detail for the question."
+    )
 
     config = types.GenerateContentConfig(
         max_output_tokens=MAX_OUTPUT_TOKENS,
         temperature=0.5,
+        system_instruction=instruction,
     )
 
     for model in (GEMINI_MODEL, GEMINI_BACKUP_MODEL):
@@ -259,12 +288,14 @@ def stream_chat_response(history, message):
             yield "No response received."
             return
         except Exception as error:
-            logger.warning("Gemini streaming model %s failed: %s", model, type(error).__name__)
+            logger.warning(
+                "Gemini streaming model %s failed: %s",
+                model, type(error).__name__
+            )
             if model == GEMINI_BACKUP_MODEL:
                 logger.exception("Gemini backup streaming failed")
                 yield "Alpha AI could not generate a response. Please try again later."
                 return
-
 
 
 # ============================================================
@@ -287,7 +318,8 @@ DIAGRAM_INTENT = re.compile(
     r"\b(explain|diagram|structure|process|cycle|working|"
     r"how does|how do|parts of|labelled|labeled|flowchart|"
     r"photosynthesis|water cycle|solar system|heart|cell|"
-    r"circuit|atom|molecule|human body)\b",
+    r"circuit|atom|molecule|human body|jupiter|earth|"
+    r"planet|solar system|volcano|electricity)\b",
     re.IGNORECASE
 )
 
@@ -297,18 +329,60 @@ SEARCH_IMAGE_INTENT = re.compile(
     re.IGNORECASE,
 )
 
+# Broad educational/science topics can receive visuals even when the user
+# enters a short prompt such as "Jupiter". Greetings and calculations are excluded.
+VISUAL_TOPIC_WORDS = {
+    "jupiter", "saturn", "mars", "earth", "venus", "mercury", "neptune",
+    "uranus", "sun", "moon", "solar", "planet", "planets", "space",
+    "galaxy", "nebula", "star", "stars", "blackhole", "black", "hole",
+    "atom", "molecule", "cell", "heart", "brain", "lungs", "photosynthesis",
+    "gravity", "volcano", "ocean", "dinosaur", "fossil", "electricity",
+    "magnet", "magnetism", "evolution", "ecosystem", "water", "cycle",
+}
+
 
 def should_make_visuals(message):
-    if NON_VISUAL_INTENT.match(message or ""):
+    message = (message or "").strip()
+    if not message or NON_VISUAL_INTENT.match(message):
         return False
-    if calculate_expression((message or "").strip()) is not None:
+    if calculate_expression(message) is not None:
         return False
-    return len((message or "").split()) >= 2
+
+    words = re.findall(r"[a-zA-Z]+", message.lower())
+    if not words:
+        return False
+
+    if len(words) == 1 and words[0] in VISUAL_TOPIC_WORDS:
+        return True
+
+    if SEARCH_IMAGE_INTENT.search(message):
+        return True
+
+    question_patterns = (
+        r"\b(what is|who is|tell me about|explain|describe|"
+        r"how does|how do|why does|why is|what are|"
+        r"show me|teach me)\b"
+    )
+    return bool(re.search(question_patterns, message, re.IGNORECASE))
 
 
 def should_generate_ai_image(message):
-    # FLUX is intentionally restricted to explicit imaginative/future requests.
+    # FLUX remains limited to explicit imaginative/future image requests.
     return bool(FUTURE_INTENT.search(message or ""))
+
+
+def image_search_query(message):
+    """Trim common question wording to improve Openverse search relevance."""
+    query = (message or "").strip()
+    query = re.sub(
+        r"^(please\s+)?(tell me about|what is|explain|describe|show me|"
+        r"find|search for|search|images of|photos of)\s+",
+        "",
+        query,
+        flags=re.IGNORECASE,
+    )
+    query = re.sub(r"[?.!,]+$", "", query).strip()
+    return query[:160] or (message or "")[:160]
 
 
 # ============================================================
@@ -316,7 +390,7 @@ def should_generate_ai_image(message):
 # ============================================================
 
 def search_images(query, limit=3):
-    """Search openly licensed images. Anonymous API access is rate-limited."""
+    """Search openly licensed images. Anonymous API access may be rate-limited."""
     try:
         response = requests.get(
             OPENVERSE_API,
@@ -326,7 +400,7 @@ def search_images(query, limit=3):
                 "mature": "false",
             },
             headers={"User-Agent": "AlphaAI/1.0 (visual learning app)"},
-            timeout=25,
+            timeout=18,
         )
         response.raise_for_status()
         results = response.json().get("results", [])
@@ -350,7 +424,7 @@ def search_images(query, limit=3):
 
 
 def download_openverse_image(item):
-    """Download a result thumbnail for display/collage; reject non-image responses."""
+    """Download an HTTPS image thumbnail and validate it before display."""
     try:
         parsed = urlparse(item["image_url"])
         if parsed.scheme != "https":
@@ -359,7 +433,7 @@ def download_openverse_image(item):
         response = requests.get(
             item["image_url"],
             headers={"User-Agent": "AlphaAI/1.0"},
-            timeout=25,
+            timeout=18,
             stream=True,
         )
         response.raise_for_status()
@@ -373,7 +447,7 @@ def download_openverse_image(item):
             return None
 
         path = IMAGE_FOLDER / f"openverse_{uuid.uuid4().hex}.jpg"
-        with Image.open(__import__("io").BytesIO(content)) as source:
+        with Image.open(io.BytesIO(content)) as source:
             image = ImageOps.exif_transpose(source).convert("RGB")
             image.thumbnail((1100, 800))
             image.save(path, "JPEG", quality=88, optimize=True)
@@ -388,11 +462,12 @@ def download_openverse_image(item):
 # ============================================================
 
 def merge_three_images(image_paths, output_path=None):
-    """Create a labelled 3-panel collage from downloaded images."""
+    """Create a labelled collage from up to three downloaded images."""
     paths = [path for path in image_paths if path and Path(path).exists()]
     if len(paths) < 2:
         return None
 
+    paths = paths[:3]
     canvas_width, canvas_height = 1200, 470
     panel_width = canvas_width // len(paths)
     canvas = Image.new("RGB", (canvas_width, canvas_height), "white")
@@ -403,13 +478,16 @@ def merge_three_images(image_paths, output_path=None):
     except Exception:
         font = ImageFont.load_default()
 
-    for index, path in enumerate(paths[:3]):
+    for index, path in enumerate(paths):
         try:
             with Image.open(path) as source:
                 image = ImageOps.fit(source.convert("RGB"), (panel_width - 16, 390))
             x = index * panel_width + 8
             canvas.paste(image, (x, 8))
-            draw.text((x + 4, 410), f"Image {index + 1}", fill="black", font=font)
+            draw.text(
+                (x + 4, 410), f"Image {index + 1}",
+                fill="black", font=font
+            )
         except Exception:
             continue
 
@@ -426,8 +504,8 @@ def merge_three_images(image_paths, output_path=None):
 
 def generate_diagram(topic):
     """
-    Create a simple concept-map style diagram locally.
-    It is an overview illustration, not a precise scientific schematic.
+    Create a general concept-map illustration.
+    It is not a precise scientific or engineering schematic.
     """
     width, height = 1200, 720
     image = Image.new("RGB", (width, height), "#f5f8ff")
@@ -441,9 +519,11 @@ def generate_diagram(topic):
         title_font = box_font = small_font = ImageFont.load_default()
 
     title = (topic or "Topic").strip()[:65]
-    draw.text((50, 35), f"{title}: concept overview", fill="#14213d", font=title_font)
+    draw.text(
+        (50, 35), f"{title}: concept overview",
+        fill="#14213d", font=title_font
+    )
 
-    center = (600, 350)
     boxes = [
         (70, 170, 410, 315, "KEY IDEA", "What the topic means"),
         (790, 170, 1130, 315, "STRUCTURE", "Main parts or components"),
@@ -451,7 +531,6 @@ def generate_diagram(topic):
         (790, 470, 1130, 615, "IMPORTANCE", "Why it matters"),
     ]
 
-    # Connectors behind the boxes.
     for x1, y1, x2, y2 in [
         (410, 242, 520, 325),
         (790, 242, 680, 325),
@@ -461,45 +540,33 @@ def generate_diagram(topic):
         draw.line((x1, y1, x2, y2), fill="#607d9b", width=6)
 
     draw.rounded_rectangle(
-        (475, 275, 725, 425),
-        radius=28,
-        fill="#dceafe",
-        outline="#285a9f",
-        width=5,
+        (475, 275, 725, 425), radius=28,
+        fill="#dceafe", outline="#285a9f", width=5
     )
-    center_text = textwrap.fill(title, width=17)
     draw.multiline_text(
-        (600, 350),
-        center_text,
-        fill="#14213d",
-        font=box_font,
-        anchor="mm",
-        align="center",
-        spacing=8,
+        (600, 350), textwrap.fill(title, width=17),
+        fill="#14213d", font=box_font,
+        anchor="mm", align="center", spacing=8
     )
 
     for x1, y1, x2, y2, heading, description in boxes:
         draw.rounded_rectangle(
-            (x1, y1, x2, y2),
-            radius=22,
-            fill="white",
-            outline="#8aa7c7",
-            width=4,
+            (x1, y1, x2, y2), radius=22,
+            fill="white", outline="#8aa7c7", width=4
         )
-        draw.text((x1 + 22, y1 + 24), heading, fill="#174a7e", font=box_font)
+        draw.text(
+            (x1 + 22, y1 + 24), heading,
+            fill="#174a7e", font=box_font
+        )
         draw.multiline_text(
-            (x1 + 22, y1 + 75),
-            textwrap.fill(description, width=25),
-            fill="#27364b",
-            font=small_font,
-            spacing=7,
+            (x1 + 22, y1 + 75), textwrap.fill(description, width=25),
+            fill="#27364b", font=small_font, spacing=7
         )
 
     draw.text(
         (50, 675),
-        "General concept map only — not a labelled scientific or engineering schematic.",
-        fill="#555555",
-        font=small_font,
+        "General concept map only — not a precision scientific schematic.",
+        fill="#555555", font=small_font
     )
 
     output_path = IMAGE_FOLDER / f"alpha_diagram_{uuid.uuid4().hex}.png"
@@ -548,78 +615,152 @@ def generate_image(prompt):
 
 
 # ============================================================
-# BUILD VISUAL ANSWER
+# INLINE VISUAL ANSWERS
 # ============================================================
 
-def build_visuals(message):
-    gallery_items = []
-    info_lines = []
-    downloaded_paths = []
-
+def build_inline_answer(message, answer):
+    """
+    Return one assistant chat message whose content alternates between
+    text and image components. Images therefore appear between paragraphs
+    inside the answer, not in a separate gallery below the chatbot.
+    """
     if not should_make_visuals(message):
-        return gallery_items, ""
+        return answer, "No additional visuals needed."
 
-    # Network image search runs only when the user explicitly asks to find images.
-    # This prevents every ordinary question from waiting on an external image API.
-    results = search_images(message, limit=3) if SEARCH_IMAGE_INTENT.search(message) else []
-    for item in results:
-        local_path = download_openverse_image(item)
-        if not local_path:
+    query = image_search_query(message)
+    results = search_images(query, limit=3)
+
+    paragraphs = [
+        part.strip()
+        for part in re.split(r"\n\s*\n", answer.strip())
+        if part.strip()
+    ]
+
+    # Split a single long paragraph into readable chunks if possible.
+    if len(paragraphs) < 2:
+        sentences = re.split(r"(?<=[.!?])\s+", answer.strip())
+        if len(sentences) >= 4:
+            cut1 = max(1, len(sentences) // 3)
+            cut2 = max(cut1 + 1, (2 * len(sentences)) // 3)
+            paragraphs = [
+                " ".join(sentences[:cut1]),
+                " ".join(sentences[cut1:cut2]),
+                " ".join(sentences[cut2:]),
+            ]
+
+    content_parts = []
+    credits = []
+    downloaded = []
+
+    # Add explanatory text and embed the first image after the introduction.
+    for index, paragraph in enumerate(paragraphs):
+        content_parts.append(paragraph)
+
+        insert_image_here = index == 0 or (
+            index == 2 and len(results) > 1
+        )
+        if not insert_image_here:
             continue
-        downloaded_paths.append(local_path)
-        caption = (
-            f"{item['title']} | Creator: {item['creator']} | "
+
+        result_index = len(downloaded)
+        if result_index >= len(results):
+            continue
+
+        item = results[result_index]
+        image_path = download_openverse_image(item)
+        if not image_path:
+            continue
+
+        downloaded.append(image_path)
+        content_parts.append(
+            gr.Image(
+                value=image_path,
+                label=item["title"],
+                show_label=True,
+                container=False,
+                height=300,
+                interactive=False,
+            )
+        )
+
+        credit = (
+            f"**Image credit:** {item['title']}  \n"
+            f"Creator: {item['creator']}  \n"
             f"Licence: {item['license']}"
         )
-        gallery_items.append((local_path, caption))
+        if item.get("source_url"):
+            credit += f"  \n[View original image]({item['source_url']})"
+        if item.get("license_url"):
+            credit += f" · [Licence details]({item['license_url']})"
+        content_parts.append(credit)
+        credits.append(credit)
 
-        source_line = (
-            f"- {item['title']} — {item['creator']}; "
-            f"licence: {item['license']}"
-        )
-        if item["source_url"]:
-            source_line += f"; source: {item['source_url']}"
-        if item["license_url"]:
-            source_line += f"; licence details: {item['license_url']}"
-        info_lines.append(source_line)
+    # Preserve the collage feature and place the collage inside the answer too.
+    if len(downloaded) >= 2:
+        collage_path = merge_three_images(downloaded[:3])
+        if collage_path:
+            content_parts.append("**Combined image comparison:**")
+            content_parts.append(
+                gr.Image(
+                    value=collage_path,
+                    label="Combined image collage",
+                    show_label=True,
+                    container=False,
+                    height=300,
+                    interactive=False,
+                )
+            )
 
-    # Combine the real images into one visual when at least two are available.
-    if len(downloaded_paths) >= 2:
-        collage = merge_three_images(downloaded_paths[:3])
-        if collage:
-            gallery_items.append((collage, "Combined image collage made from the search results"))
-
-    # Add a local diagram for educational/process questions.
+    # Add a general educational concept map inline when appropriate.
     if DIAGRAM_INTENT.search(message):
         diagram_path = generate_diagram(message)
-        gallery_items.append((diagram_path, "General concept overview diagram"))
+        content_parts.append("**Concept overview:**")
+        content_parts.append(
+            gr.Image(
+                value=diagram_path,
+                label="General concept overview",
+                show_label=True,
+                container=False,
+                height=300,
+                interactive=False,
+            )
+        )
 
-    # FLUX is deliberately reserved for futuristic/imaginary image requests.
+    # FLUX is used only for explicit imaginative/futuristic image requests.
     if should_generate_ai_image(message):
         try:
-            prompt = (
-                "Create a clear, high-quality conceptual illustration for this request: "
+            flux_path = generate_image(
+                "Create a clear, high-quality conceptual illustration for: "
                 + message.strip()
                 + ". Do not add text, labels, logos, or watermarks."
             )
-            flux_path = generate_image(prompt)
-            gallery_items.append((flux_path, "AI-generated conceptual illustration"))
+            content_parts.append("**AI-generated conceptual illustration:**")
+            content_parts.append(
+                gr.Image(
+                    value=flux_path,
+                    label="AI-generated illustration",
+                    show_label=True,
+                    container=False,
+                    height=300,
+                    interactive=False,
+                )
+            )
         except Exception as error:
             logger.warning("Optional FLUX image was not generated: %s", error)
-            info_lines.append(
-                "AI image was skipped because image generation was unavailable."
+            content_parts.append(
+                "AI illustration was skipped because image generation was unavailable."
             )
 
-    if not gallery_items:
-        info_lines.append(
-            "No suitable openly licensed images were found. "
-            "Try a more specific question."
+    if not downloaded and len(content_parts) == len(paragraphs):
+        return answer, (
+            "Text answer is ready. No suitable openly licensed images "
+            "could be loaded for this query."
         )
 
-    info = "\n".join(info_lines)
-    if info:
-        info = "Image credits and source information:\n" + info
-    return gallery_items, info
+    return content_parts, (
+        f"Visual answer ready. Embedded {len(downloaded)} sourced image(s)"
+        " inside the answer."
+    )
 
 
 # ============================================================
@@ -637,8 +778,11 @@ def magic_headers():
 
 def magic_request(method, endpoint, **kwargs):
     response = requests.request(
-        method, MAGIC_HOUR_BASE_URL + endpoint,
-        headers=magic_headers(), timeout=90, **kwargs
+        method,
+        MAGIC_HOUR_BASE_URL + endpoint,
+        headers=magic_headers(),
+        timeout=90,
+        **kwargs
     )
     if not response.ok:
         try:
@@ -646,7 +790,9 @@ def magic_request(method, endpoint, **kwargs):
             message = data.get("message", response.text[:500])
         except Exception:
             message = response.text[:500]
-        raise RuntimeError(f"Magic Hour HTTP {response.status_code}: {message}")
+        raise RuntimeError(
+            f"Magic Hour HTTP {response.status_code}: {message}"
+        )
     return response.json()
 
 
@@ -656,29 +802,45 @@ def magic_upload_image(image_path):
     extension = Path(image_path).suffix.lower().replace(".", "")
     if extension not in ("jpg", "jpeg", "png", "webp"):
         extension = "png"
-    result = magic_request("POST", "/v1/files/upload-urls", json={
-        "items": [{"type": "image", "extension": extension}]
-    })
+
+    result = magic_request(
+        "POST",
+        "/v1/files/upload-urls",
+        json={"items": [{"type": "image", "extension": extension}]}
+    )
     items = result.get("items", [])
     if not items:
         raise RuntimeError("Magic Hour did not return an upload URL.")
+
     upload_url = items[0]["upload_url"]
     file_path = items[0]["file_path"]
-    content_type = "image/jpeg" if extension in ("jpg", "jpeg") else f"image/{extension}"
+    content_type = (
+        "image/jpeg" if extension in ("jpg", "jpeg")
+        else f"image/{extension}"
+    )
+
     with open(image_path, "rb") as file:
         upload_response = requests.put(
-            upload_url, data=file, headers={"Content-Type": content_type}, timeout=120
+            upload_url,
+            data=file,
+            headers={"Content-Type": content_type},
+            timeout=120
         )
     upload_response.raise_for_status()
     return file_path
 
 
-def create_magic_video(prompt, seconds=5, mode="Text to Video", image_path=None, resolution=None):
+def create_magic_video(
+    prompt, seconds=5, mode="Text to Video",
+    image_path=None, resolution=None
+):
     if not prompt or not prompt.strip():
         raise RuntimeError("Please enter a video prompt.")
+
     seconds = int(seconds)
     if seconds < 1 or seconds > 10:
         raise RuntimeError("Choose a duration between 1 and 10 seconds.")
+
     resolution = resolution or MAGIC_HOUR_VIDEO_RESOLUTION
     payload = {
         "name": "Alpha AI Video",
@@ -688,17 +850,23 @@ def create_magic_video(prompt, seconds=5, mode="Text to Video", image_path=None,
         "audio": False,
         "style": {"prompt": prompt.strip()},
     }
+
     if mode == "Image to Video":
         if not image_path:
             raise RuntimeError("Upload an image for image-to-video generation.")
-        payload["assets"] = {"image_file_path": magic_upload_image(image_path)}
+        payload["assets"] = {
+            "image_file_path": magic_upload_image(image_path)
+        }
         endpoint = "/v1/image-to-video"
     else:
         endpoint = "/v1/text-to-video"
+
     result = magic_request("POST", endpoint, json=payload)
     project_id = result.get("id") or result.get("project_id")
     if not project_id:
-        raise RuntimeError("Magic Hour did not return a project ID. Check your project library.")
+        raise RuntimeError(
+            "Magic Hour did not return a project ID. Check your project library."
+        )
     return project_id
 
 
@@ -719,13 +887,16 @@ def get_magic_video_status(project_id):
 def download_magic_video(video_url):
     if not video_url:
         raise RuntimeError("Video download URL is missing.")
+
     response = requests.get(video_url, timeout=300, stream=True)
     response.raise_for_status()
+
     output_path = VIDEO_FOLDER / f"alpha_video_{uuid.uuid4().hex}.mp4"
     with open(output_path, "wb") as file:
         for chunk in response.iter_content(chunk_size=1024 * 1024):
             if chunk:
                 file.write(chunk)
+
     if not output_path.exists() or output_path.stat().st_size == 0:
         raise RuntimeError("Downloaded video file is empty.")
     return str(output_path)
@@ -736,14 +907,23 @@ def wait_for_magic_video(project_id, max_attempts=90, interval=10):
         project = get_magic_video_status(project_id)
         status = str(project.get("status", "unknown")).lower()
         logger.info("Magic Hour project status: %s", status)
+
         if status in ("complete", "completed"):
             downloads = project.get("downloads", [])
             if not downloads:
-                raise RuntimeError("Video completed but no download was returned.")
+                raise RuntimeError(
+                    "Video completed but no download was returned."
+                )
             return download_magic_video(downloads[0].get("url"))
+
         if status in ("error", "canceled", "cancelled", "failed"):
-            raise RuntimeError(f"Video generation ended: {status}. {project.get('error', '')}")
+            raise RuntimeError(
+                f"Video generation ended: {status}. "
+                f"{project.get('error', '')}"
+            )
+
         time.sleep(interval)
+
     raise TimeoutError(
         f"Video is still rendering. Recover it later with Project ID: {project_id}"
     )
@@ -753,9 +933,14 @@ def generate_video(prompt, seconds, mode, image_path, resolution, owner):
     project_id = None
     try:
         yield "Submitting your video request...", None, None, ""
-        project_id = create_magic_video(prompt, seconds, mode, image_path, resolution)
+        project_id = create_magic_video(
+            prompt, seconds, mode, image_path, resolution
+        )
         save_video_project(owner, project_id)
-        yield "Magic Hour accepted your request. Waiting for the finished MP4...", None, None, project_id
+        yield (
+            "Magic Hour accepted your request. Waiting for the finished MP4...",
+            None, None, project_id
+        )
         video_path = wait_for_magic_video(project_id)
         yield "Your video is ready!", video_path, video_path, project_id
     except TimeoutError as error:
@@ -769,30 +954,60 @@ def recover_video(project_id):
     try:
         if not project_id or not project_id.strip():
             raise RuntimeError("Enter your existing Magic Hour project ID.")
+
         project = get_magic_video_status(project_id.strip())
         status = str(project.get("status", "unknown")).lower()
+
         if status in ("complete", "completed"):
             downloads = project.get("downloads", [])
             if not downloads:
-                raise RuntimeError("Video is complete but no download is available.")
+                raise RuntimeError(
+                    "Video is complete but no download is available."
+                )
             path = download_magic_video(downloads[0].get("url"))
             return "Video recovered successfully!", path, path
-        if status in ("queued", "rendering", "draft", "processing", "pending"):
-            return f"Video is still processing. Status: {status}. Try again later with the same Project ID.", None, None
-        return f"Project status: {status}. Details: {project.get('error', '')}", None, None
+
+        if status in (
+            "queued", "rendering", "draft", "processing", "pending"
+        ):
+            return (
+                f"Video is still processing. Status: {status}. "
+                "Try again later with the same Project ID.",
+                None, None
+            )
+
+        return (
+            f"Project status: {status}. Details: {project.get('error', '')}",
+            None, None
+        )
     except Exception as error:
         return f"Could not recover video: {error}", None, None
 
 
 def estimate_magic_video(seconds, mode, resolution):
     try:
-        tool = "image-to-video" if mode == "Image to Video" else "text-to-video"
-        result = magic_request("GET", "/v1/estimate/video", params={
-            "tool": tool, "model": MAGIC_HOUR_VIDEO_MODEL,
-            "resolution": resolution, "end_seconds": int(seconds), "audio": False,
-        })
+        tool = (
+            "image-to-video" if mode == "Image to Video"
+            else "text-to-video"
+        )
+        result = magic_request(
+            "GET",
+            "/v1/estimate/video",
+            params={
+                "tool": tool,
+                "model": MAGIC_HOUR_VIDEO_MODEL,
+                "resolution": resolution,
+                "end_seconds": int(seconds),
+                "audio": False,
+            }
+        )
         credits = result.get("estimated_credits")
-        return f"Estimated cost: {credits} credits. Check your balance before generating." if credits is not None else f"Estimate response: {result}"
+        if credits is not None:
+            return (
+                f"Estimated cost: {credits} credits. "
+                "Check your balance before generating."
+            )
+        return f"Estimate response: {result}"
     except Exception as error:
         return f"Could not estimate credits: {error}"
 
@@ -810,6 +1025,7 @@ def check_magic_account():
 
 def chat_function(message, history, owner, conversation_id):
     history = history or []
+
     if not message or not message.strip():
         yield history, "", conversation_id, [], "Enter a message first."
         return
@@ -819,34 +1035,49 @@ def chat_function(message, history, owner, conversation_id):
 
     previous_messages = load_messages(conversation_id)
     save_message(conversation_id, "user", message)
+
     history.append({"role": "user", "content": message})
     history.append({"role": "assistant", "content": ""})
 
-    # Show the user's message immediately, then stream the answer token-by-token.
     yield history, "", conversation_id, [], "Alpha is thinking..."
 
     answer = ""
     for partial_answer in stream_chat_response(previous_messages, message):
         answer = partial_answer
-        history[-1]["content"] = answer
+        history[-1] = {"role": "assistant", "content": answer}
         yield history, "", conversation_id, [], "Generating answer..."
 
     if not answer:
         answer = "No response received."
-        history[-1]["content"] = answer
+        history[-1] = {"role": "assistant", "content": answer}
 
     save_message(conversation_id, "assistant", answer)
-    yield history, "", conversation_id, [], "Answer ready. Preparing requested visuals if needed..."
 
-    # Keep image/diagram work after the text answer, so it cannot delay the answer.
+    # Build images only after the text response is complete. Normal chat never
+    # starts video generation. Inline image components are placed in this same
+    # assistant message, between the text paragraphs.
     if should_make_visuals(message):
         try:
-            gallery_items, source_info = build_visuals(message)
-            visual_status = source_info or ("Visuals are ready." if gallery_items else "No extra visuals were needed.")
-            yield history, "", conversation_id, gallery_items, visual_status
+            inline_content, visual_status = build_inline_answer(message, answer)
+            history[-1] = gr.ChatMessage(
+                role="assistant",
+                content=inline_content,
+            )
+            yield (
+                history, "", conversation_id, [], visual_status
+            )
         except Exception as error:
-            logger.exception("Visual generation failed")
-            yield history, "", conversation_id, [], f"Text answer is ready; visuals unavailable: {error}"
+            logger.exception("Inline visual generation failed")
+            history[-1] = {"role": "assistant", "content": answer}
+            yield (
+                history, "", conversation_id, [],
+                f"Text answer ready. Images unavailable: {error}"
+            )
+    else:
+        yield (
+            history, "", conversation_id, [],
+            "Answer ready."
+        )
 
 
 # ============================================================
@@ -862,7 +1093,10 @@ def new_chat(owner):
     return (
         [],
         conversation_id,
-        gr.update(choices=get_conversations(owner), value=conversation_id),
+        gr.update(
+            choices=get_conversations(owner),
+            value=conversation_id
+        ),
         [],
         "",
     )
@@ -871,10 +1105,12 @@ def new_chat(owner):
 def select_chat(conversation_id):
     if not conversation_id:
         return [], conversation_id, [], ""
-    # Visual files are not persisted in SQLite; old chat text is restored.
-    return load_messages(conversation_id), conversation_id, [], (
-        "Previous text conversation restored. Images are generated again "
-        "when you ask a new question."
+    return (
+        load_messages(conversation_id),
+        conversation_id,
+        [],
+        "Previous text conversation restored. Inline images are fetched "
+        "again for new questions; previous text remains saved."
     )
 
 
@@ -882,7 +1118,10 @@ def rename_chat(conversation_id, new_title, owner):
     if not conversation_id:
         return gr.update()
     rename_conversation(conversation_id, new_title)
-    return gr.update(choices=get_conversations(owner), value=conversation_id)
+    return gr.update(
+        choices=get_conversations(owner),
+        value=conversation_id
+    )
 
 
 def remove_chat(conversation_id, owner):
@@ -891,7 +1130,10 @@ def remove_chat(conversation_id, owner):
     return (
         [],
         None,
-        gr.update(choices=get_conversations(owner), value=None),
+        gr.update(
+            choices=get_conversations(owner),
+            value=None
+        ),
         [],
         "",
     )
@@ -929,10 +1171,7 @@ button {
 # ALPHA AI INTERFACE
 # ============================================================
 
-with gr.Blocks(
-    title="Alpha AI - Think Beyond Limits",
-) as demo:
-
+with gr.Blocks(title="Alpha AI - Think Beyond Limits") as demo:
     owner_state = gr.State(value=str(uuid.uuid4()))
     conversation_state = gr.State(value=None)
 
@@ -944,8 +1183,9 @@ with gr.Blocks(
         with gr.Tab("AI Chat"):
             chatbot = gr.Chatbot(
                 label="Alpha Conversation",
-                height=520,
+                height=600,
                 elem_id="chatbot",
+                layout="panel",
             )
 
             message_box = gr.Textbox(
@@ -958,17 +1198,20 @@ with gr.Blocks(
                 send_button = gr.Button("Send", variant="primary")
                 clear_button = gr.Button("New Chat")
 
+            # Kept for compatibility/status. Inline answer images appear in
+            # the chatbot itself, not in this gallery.
             visual_gallery = gr.Gallery(
-                label="Images and Educational Visuals",
+                label="Additional Visuals",
                 columns=2,
                 height="auto",
                 object_fit="contain",
                 allow_preview=True,
+                visible=False,
             )
 
             visual_status = gr.Textbox(
-                label="Image credits and visual status",
-                lines=5,
+                label="Visual status",
+                lines=2,
                 interactive=False,
             )
 
@@ -983,7 +1226,9 @@ with gr.Blocks(
             with gr.Row():
                 rename_box = gr.Textbox(label="New chat title")
                 rename_button = gr.Button("Rename Chat")
-                delete_button = gr.Button("Delete Chat", variant="stop")
+                delete_button = gr.Button(
+                    "Delete Chat", variant="stop"
+                )
 
             chat_inputs = [
                 message_box,
@@ -1045,7 +1290,11 @@ with gr.Blocks(
 
             rename_button.click(
                 rename_chat,
-                inputs=[conversation_state, rename_box, owner_state],
+                inputs=[
+                    conversation_state,
+                    rename_box,
+                    owner_state,
+                ],
                 outputs=[conversation_dropdown],
             )
 
@@ -1063,17 +1312,22 @@ with gr.Blocks(
 
         with gr.Tab("AI Image Generator"):
             gr.Markdown("## Create Images with Alpha AI")
-
             image_prompt = gr.Textbox(
                 label="Image Prompt",
                 placeholder="Describe the image you want...",
                 lines=4,
             )
-            image_button = gr.Button("Generate Image", variant="primary")
-            generated_image = gr.Image(label="Generated Image", type="filepath")
+            image_button = gr.Button(
+                "Generate Image", variant="primary"
+            )
+            generated_image = gr.Image(
+                label="Generated Image", type="filepath"
+            )
             image_download = gr.File(label="Download Image")
 
             def create_image_tab(prompt):
+                if not prompt or not prompt.strip():
+                    raise gr.Error("Enter an image prompt first.")
                 path = generate_image(prompt)
                 return path, path
 
@@ -1085,64 +1339,137 @@ with gr.Blocks(
 
         with gr.Tab("AI Video Generator"):
             gr.Markdown("## Magic Hour Video Generation")
-            gr.Markdown("Generate a video here. Normal AI Chat questions will not start video generation.")
+            gr.Markdown(
+                "Generate a video here. Normal AI Chat questions will "
+                "not start video generation."
+            )
+
             video_mode = gr.Radio(
                 choices=["Text to Video", "Image to Video"],
-                value="Text to Video", label="Generation Mode"
+                value="Text to Video",
+                label="Generation Mode",
             )
             video_prompt = gr.Textbox(
                 label="Video Prompt",
-                placeholder="A realistic animation of Jupiter rotating in space...",
+                placeholder=(
+                    "A realistic animation of Jupiter rotating in space..."
+                ),
                 lines=4,
             )
-            video_image = gr.Image(label="Starting Image", type="filepath")
+            video_image = gr.Image(
+                label="Starting Image", type="filepath"
+            )
             video_duration = gr.Slider(
-                minimum=1, maximum=10, value=5, step=1, label="Video Duration (seconds)"
+                minimum=1,
+                maximum=10,
+                value=5,
+                step=1,
+                label="Video Duration (seconds)",
             )
             video_resolution = gr.Dropdown(
-                choices=["480p"], value="480p", label="Resolution"
+                choices=["480p"],
+                value="480p",
+                label="Resolution",
             )
+
             with gr.Row():
                 estimate_button = gr.Button("Estimate Credits")
-                account_button = gr.Button("Check Magic Hour Account")
-            estimate_output = gr.Textbox(label="Estimated Cost", interactive=False)
-            account_output = gr.Textbox(label="Magic Hour Account", interactive=False)
-            generate_video_button = gr.Button("Generate Video", variant="primary")
-            video_status = gr.Textbox(label="Generation Status", lines=4, interactive=False)
-            project_id_output = gr.Textbox(label="Project ID (for recovery)", interactive=False)
-            generated_video = gr.Video(label="Your Generated Video")
-            video_download = gr.File(label="Download Your Video")
+                account_button = gr.Button(
+                    "Check Magic Hour Account"
+                )
+
+            estimate_output = gr.Textbox(
+                label="Estimated Cost", interactive=False
+            )
+            account_output = gr.Textbox(
+                label="Magic Hour Account", interactive=False
+            )
+            generate_video_button = gr.Button(
+                "Generate Video", variant="primary"
+            )
+            video_status = gr.Textbox(
+                label="Generation Status",
+                lines=4,
+                interactive=False,
+            )
+            project_id_output = gr.Textbox(
+                label="Project ID (for recovery)",
+                interactive=False,
+            )
+            generated_video = gr.Video(
+                label="Your Generated Video"
+            )
+            video_download = gr.File(
+                label="Download Your Video"
+            )
 
             estimate_button.click(
                 estimate_magic_video,
-                inputs=[video_duration, video_mode, video_resolution],
+                inputs=[
+                    video_duration,
+                    video_mode,
+                    video_resolution,
+                ],
                 outputs=[estimate_output],
             )
-            account_button.click(check_magic_account, inputs=[], outputs=[account_output])
+            account_button.click(
+                check_magic_account,
+                inputs=[],
+                outputs=[account_output],
+            )
             generate_video_button.click(
                 generate_video,
-                inputs=[video_prompt, video_duration, video_mode, video_image, video_resolution, owner_state],
-                outputs=[video_status, generated_video, video_download, project_id_output],
+                inputs=[
+                    video_prompt,
+                    video_duration,
+                    video_mode,
+                    video_image,
+                    video_resolution,
+                    owner_state,
+                ],
+                outputs=[
+                    video_status,
+                    generated_video,
+                    video_download,
+                    project_id_output,
+                ],
                 concurrency_limit=1,
                 concurrency_id="alpha_video",
             )
 
         with gr.Tab("Recover Video"):
             gr.Markdown(
-                "## Recover an Existing Video\n\nEnter the original Magic Hour Project ID. "
-                "This checks the existing project and does not create another video."
+                "## Recover an Existing Video\n\n"
+                "Enter the original Magic Hour Project ID. This checks "
+                "the existing project and does not create another video."
             )
             recovery_project_id = gr.Textbox(
-                label="Existing Magic Hour Project ID", placeholder="Enter your project ID..."
+                label="Existing Magic Hour Project ID",
+                placeholder="Enter your project ID...",
             )
-            recover_button = gr.Button("Check and Recover Video", variant="primary")
-            recovery_status = gr.Textbox(label="Recovery Status", lines=4, interactive=False)
-            recovered_video = gr.Video(label="Recovered Video")
-            recovered_download = gr.File(label="Download Recovered Video")
+            recover_button = gr.Button(
+                "Check and Recover Video", variant="primary"
+            )
+            recovery_status = gr.Textbox(
+                label="Recovery Status",
+                lines=4,
+                interactive=False,
+            )
+            recovered_video = gr.Video(
+                label="Recovered Video"
+            )
+            recovered_download = gr.File(
+                label="Download Recovered Video"
+            )
+
             recover_button.click(
                 recover_video,
                 inputs=[recovery_project_id],
-                outputs=[recovery_status, recovered_video, recovered_download],
+                outputs=[
+                    recovery_status,
+                    recovered_video,
+                    recovered_download,
+                ],
                 concurrency_limit=1,
                 concurrency_id="alpha_video",
             )
@@ -1158,9 +1485,9 @@ with gr.Blocks(
                 - General AI conversations
                 - Learning and education
                 - Mathematics and science
-                - Openly licensed image search
-                - Locally generated concept diagrams
-                - Image collages made from search results
+                - Inline openly licensed images inside chat answers
+                - Educational concept diagrams inside chat answers
+                - Collages made from up to three search images
                 - Selective AI-generated illustrations
                 - Magic Hour text-to-video and image-to-video generation
                 - Video project recovery and credit estimation
@@ -1172,9 +1499,9 @@ with gr.Blocks(
                 - Cloudflare Workers AI (optional image generation)
                 - Magic Hour (video generation)
 
-                Openverse images retain their individual creator and licence
-                information. Diagrams are general concept maps unless stated
-                otherwise; they are not precision scientific schematics.
+                Openverse images retain creator and licence information.
+                Concept diagrams are general overviews, not precision
+                scientific schematics.
                 """
             )
 
