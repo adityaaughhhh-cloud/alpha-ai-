@@ -447,10 +447,83 @@ EXPLICIT_AI_IMAGE_INTENT = re.compile(
     re.IGNORECASE
 )
 
-# Each topic has a preferred visual type and a search phrase.
+
+# ============================================================
+# SUBJECT EXCLUSION RULES
 #
-# photo = real photograph or illustration
-# diagram = actual educational/scientific diagram
+# Mathematics, physics and chemistry study questions
+# do not receive automatic visuals.
+# ============================================================
+
+MATH_EXCLUSION = re.compile(
+    r"\b("
+    r"mathematics|maths|math|algebra|calculus|"
+    r"trigonometry|geometry|statistics|probability|"
+    r"differentiation|integration|quadratic equation|"
+    r"linear equation|arithmetic|permutation|combination"
+    r")\b",
+    re.IGNORECASE
+)
+
+PHYSICS_EXCLUSION = re.compile(
+    r"\b("
+    r"physics|thermodynamics|electromagnetism|"
+    r"electrostatics|kinematics|dynamics|"
+    r"rotational motion|projectile motion|"
+    r"newton laws|newton's laws|"
+    r"laws of motion|fluid mechanics|"
+    r"gravitation|work energy power|"
+    r"current electricity|magnetic field|"
+    r"wave optics|ray optics|"
+    r"simple harmonic motion|"
+    r"semiconductors|mechanics"
+    r")\b",
+    re.IGNORECASE
+)
+
+CHEMISTRY_EXCLUSION = re.compile(
+    r"\b("
+    r"chemistry|thermochemistry|"
+    r"chemical equilibrium|chemical bonding|"
+    r"organic chemistry|inorganic chemistry|"
+    r"physical chemistry|chemical kinetics|"
+    r"electrochemistry|redox reaction|"
+    r"periodic properties|"
+    r"molecular orbital theory|"
+    r"chemical reaction|"
+    r"chemical reactions|"
+    r"hydrocarbon|hydrocarbons|"
+    r"iupac nomenclature|"
+    r"isomerism|buffer solution|"
+    r"equilibrium constant|"
+    r"enthalpy|enthalpy change"
+    r")\b",
+    re.IGNORECASE
+)
+
+
+def is_excluded_study_question(message):
+
+    text = (message or "").strip()
+
+    if MATH_EXCLUSION.search(text):
+        return True
+
+    if PHYSICS_EXCLUSION.search(text):
+        return True
+
+    if CHEMISTRY_EXCLUSION.search(text):
+        return True
+
+    return False
+
+
+# ============================================================
+# VISUAL TOPICS
+#
+# photo = photograph or illustration
+# diagram = educational diagram
+# ============================================================
 
 VISUAL_TOPICS = {
 
@@ -608,53 +681,84 @@ VISUAL_TOPICS = {
         "Chloroplast labelled biology diagram"
     ),
 
-    # CHEMISTRY
-
-    "atom": (
-        "diagram",
-        "Atomic structure labelled educational diagram"
-    ),
-
-    "molecule": (
-        "diagram",
-        "Molecular structure educational diagram"
-    ),
-
-    "periodic table": (
-        "diagram",
-        "Periodic table of elements educational chart"
-    ),
-
-    "water molecule": (
-        "diagram",
-        "Water H2O molecular structure diagram"
-    ),
-
-    # PHYSICS
-
-    "gravity": (
+    "animal": (
         "photo",
-        "Gravity physics educational illustration"
+        "Animals wildlife mammals birds reptiles nature photography"
     ),
 
-    "magnetism": (
-        "diagram",
-        "Magnetic field lines educational diagram"
+    "animals": (
+        "photo",
+        "Animals wildlife mammals birds reptiles nature photography"
     ),
 
-    "electric circuit": (
-        "diagram",
-        "Electric circuit labelled educational diagram"
+    "wildlife": (
+        "photo",
+        "Wildlife animals nature photography"
     ),
 
-    "electricity": (
-        "diagram",
-        "Electric circuit educational diagram"
+    "bird": (
+        "photo",
+        "Bird wildlife photography"
     ),
 
-    "volcano": (
-        "diagram",
-        "Volcano cross section labelled diagram"
+    "birds": (
+        "photo",
+        "Bird wildlife photography"
+    ),
+
+    "tiger": (
+        "photo",
+        "Tiger wildlife photograph"
+    ),
+
+    "lion": (
+        "photo",
+        "Lion wildlife photograph"
+    ),
+
+    "elephant": (
+        "photo",
+        "Elephant wildlife photograph"
+    ),
+
+    "whale": (
+        "photo",
+        "Whale ocean wildlife photograph"
+    ),
+
+    "shark": (
+        "photo",
+        "Shark underwater wildlife photograph"
+    ),
+
+    "dog": (
+        "photo",
+        "Dog animal photograph"
+    ),
+
+    "cat": (
+        "photo",
+        "Cat animal photograph"
+    ),
+
+    "plant": (
+        "photo",
+        "Plants botanical photography"
+    ),
+
+    "plants": (
+        "photo",
+        "Plants botanical photography"
+    ),
+
+    "flower": (
+        "photo",
+        "Flower botanical photograph"
+    ),
+
+    "flowers": (
+        "photo",
+        "Flowers botanical photography"
     ),
 
     # NATURE
@@ -675,8 +779,33 @@ VISUAL_TOPICS = {
     ),
 
     "ecosystem": (
-        "diagram",
-        "Ecosystem educational food web diagram"
+        "photo",
+        "Natural ecosystem wildlife photograph"
+    ),
+
+    "forest": (
+        "photo",
+        "Forest nature photography"
+    ),
+
+    "desert": (
+        "photo",
+        "Desert landscape photograph"
+    ),
+
+    "mountain": (
+        "photo",
+        "Mountain landscape photography"
+    ),
+
+    "waterfall": (
+        "photo",
+        "Waterfall nature photography"
+    ),
+
+    "volcano": (
+        "photo",
+        "Volcano eruption photograph"
     ),
 
     # TECHNOLOGY
@@ -696,6 +825,26 @@ VISUAL_TOPICS = {
         "Computer technology photograph"
     ),
 
+    "smartphone": (
+        "photo",
+        "Smartphone technology photograph"
+    ),
+
+    "internet": (
+        "photo",
+        "Internet technology network illustration"
+    ),
+
+    "satellite": (
+        "photo",
+        "Satellite in space photograph"
+    ),
+
+    "rocket": (
+        "photo",
+        "Rocket launch photograph"
+    ),
+
     # VEHICLES
 
     "lamborghini": (
@@ -711,9 +860,107 @@ VISUAL_TOPICS = {
     "rolls royce": (
         "photo",
         "Rolls Royce luxury car photograph"
+    ),
+
+    "ferrari": (
+        "photo",
+        "Ferrari sports car photograph"
+    ),
+
+    "bmw": (
+        "photo",
+        "BMW car photograph"
+    ),
+
+    "airplane": (
+        "photo",
+        "Airplane aviation photograph"
+    ),
+
+    "helicopter": (
+        "photo",
+        "Helicopter aviation photograph"
+    ),
+
+    "ship": (
+        "photo",
+        "Ship ocean photograph"
+    ),
+
+    # PLACES AND GEOGRAPHY
+
+    "india": (
+        "photo",
+        "India landmarks landscape photography"
+    ),
+
+    "norway": (
+        "photo",
+        "Norway landscape fjords photography"
+    ),
+
+    "paris": (
+        "photo",
+        "Paris Eiffel Tower city photograph"
+    ),
+
+    "london": (
+        "photo",
+        "London city landmark photograph"
+    ),
+
+    "new york": (
+        "photo",
+        "New York City skyline photograph"
+    ),
+
+    "earthquake": (
+        "photo",
+        "Earthquake geological photography"
+    ),
+
+    # HISTORY
+
+    "world war ii": (
+        "photo",
+        "World War II historical archive photographs"
+    ),
+
+    "world war 2": (
+        "photo",
+        "World War II historical archive photographs"
+    ),
+
+    "world war i": (
+        "photo",
+        "World War I historical archive photographs"
+    ),
+
+    "ancient egypt": (
+        "photo",
+        "Ancient Egypt pyramids historical photography"
+    ),
+
+    "roman empire": (
+        "photo",
+        "Roman Empire historical architecture photographs"
+    ),
+
+    "leonardo da vinci": (
+        "photo",
+        "Leonardo da Vinci historical portrait"
+    ),
+
+    "albert einstein": (
+        "photo",
+        "Albert Einstein historical portrait"
     )
 }
 
+
+# ============================================================
+# TEXT NORMALIZATION
+# ============================================================
 
 def normalize_text(text):
 
@@ -732,13 +979,13 @@ def normalize_text(text):
     ).strip()
 
 
+# ============================================================
+# TOPIC DETECTION
+# ============================================================
+
 def detect_visual_topic(message):
 
     text = normalize_text(message)
-
-    # Prefer the longest matching topic.
-    # This prevents "heart" matching before
-    # "human heart".
 
     topics = sorted(
         VISUAL_TOPICS.keys(),
@@ -758,87 +1005,21 @@ def detect_visual_topic(message):
     return None, None
 
 
-def classify_visual_request(message):
-
-    text = (message or "").strip()
-
-    if not text:
-        return {
-            "type": "none",
-            "query": ""
-        }
-
-    if NON_VISUAL_INTENT.match(text):
-        return {
-            "type": "none",
-            "query": ""
-        }
-
-    if calculate_expression(text) is not None:
-        return {
-            "type": "none",
-            "query": ""
-        }
-
-    # Explicit image generation is handled separately.
-    if EXPLICIT_AI_IMAGE_INTENT.search(text):
-        return {
-            "type": "ai_generation",
-            "query": text
-        }
-
-    # Explicit photo/image search.
-    if SEARCH_IMAGE_INTENT.search(text):
-
-        return {
-            "type": "photo",
-            "query": image_search_query(text)
-        }
-
-    topic, details = detect_visual_topic(text)
-
-    if topic:
-
-        visual_type, query = details
-
-        return {
-            "type": visual_type,
-            "query": query,
-            "topic": topic
-        }
-
-    # Do not automatically search for images for
-    # every question containing "what is" or "explain".
-
-    return {
-        "type": "none",
-        "query": ""
-    }
-
-
-def should_make_visuals(message):
-
-    return (
-        classify_visual_request(message)["type"]
-        in ("photo", "diagram", "ai_generation")
-    )
-
-
-def should_generate_ai_image(message):
-
-    return bool(
-        EXPLICIT_AI_IMAGE_INTENT.search(message or "")
-    )
-
+# ============================================================
+# IMAGE SEARCH QUERY
+# ============================================================
 
 def image_search_query(message):
 
     query = (message or "").strip()
 
     query = re.sub(
-        r"^(please\s+)?(tell me about|what is|"
-        r"what are|explain|describe|show me|"
-        r"find|search for|search|images of|photos of)\s+",
+        r"^(please\s+)?(tell me about|"
+        r"what is|what are|who is|who was|"
+        r"where is|where was|"
+        r"explain|describe|show me|"
+        r"find|search for|search|"
+        r"give me information about)\s+",
         "",
         query,
         flags=re.IGNORECASE
@@ -851,6 +1032,111 @@ def image_search_query(message):
     ).strip()
 
     return query[:160] or (message or "")[:160]
+
+
+# ============================================================
+# SMART VISUAL CLASSIFICATION
+# ============================================================
+
+def classify_visual_request(message):
+
+    text = (message or "").strip()
+
+    if not text:
+
+        return {
+            "type": "none",
+            "query": ""
+        }
+
+    # Greetings remain text-only.
+
+    if NON_VISUAL_INTENT.match(text):
+
+        return {
+            "type": "none",
+            "query": ""
+        }
+
+    # Direct arithmetic calculations remain text-only.
+
+    if calculate_expression(text) is not None:
+
+        return {
+            "type": "none",
+            "query": ""
+        }
+
+    # Exclude mathematics, physics and chemistry study questions.
+
+    if is_excluded_study_question(text):
+
+        return {
+            "type": "none",
+            "query": ""
+        }
+
+    # Explicit image generation.
+
+    if EXPLICIT_AI_IMAGE_INTENT.search(text):
+
+        return {
+            "type": "ai_generation",
+            "query": text
+        }
+
+    # Explicit image search.
+
+    if SEARCH_IMAGE_INTENT.search(text):
+
+        return {
+            "type": "photo",
+            "query": image_search_query(text)
+        }
+
+    # Biology and other recognised topics.
+
+    topic, details = detect_visual_topic(text)
+
+    if topic and details:
+
+        visual_type, query = details
+
+        return {
+            "type": visual_type,
+            "query": query,
+            "topic": topic
+        }
+
+    # DEFAULT:
+    # Other general questions automatically receive
+    # a relevant image search.
+
+    return {
+        "type": "photo",
+        "query": image_search_query(text)
+    }
+
+
+def should_make_visuals(message):
+
+    classification = classify_visual_request(
+        message
+    )
+
+    return classification["type"] in (
+        "photo",
+        "diagram",
+        "ai_generation"
+    )
+
+
+def should_generate_ai_image(message):
+
+    return (
+        classify_visual_request(message)["type"]
+        == "ai_generation"
+    )
 
 
 # ============================================================
@@ -969,9 +1255,6 @@ image can be inserted after the introductory paragraph.
         system_instruction=instruction
     )
 
-    # Avoid repeating partial answers if the primary
-    # model fails after already streaming some text.
-
     for model in (
         GEMINI_MODEL,
         GEMINI_BACKUP_MODEL
@@ -1082,8 +1365,6 @@ def score_image_relevance(item, query, visual_type):
         1
     )
 
-    # Exact phrase match receives a bonus.
-
     if normalize_text(query) in item_text:
         score += 0.5
 
@@ -1159,9 +1440,6 @@ def search_images(query, limit=5, visual_type="photo"):
                 query,
                 visual_type
             )
-
-            # Reject weak matches instead of displaying
-            # unrelated images.
 
             minimum_score = (
                 0.35
@@ -1275,8 +1553,6 @@ def download_openverse_image(item):
 
 # ============================================================
 # THREE-IMAGE COLLAGE
-# Kept available as a helper, but not automatically
-# used in ordinary AI chat.
 # ============================================================
 
 def merge_three_images(image_paths, output_path=None):
@@ -1360,9 +1636,6 @@ def merge_three_images(image_paths, output_path=None):
 
 # ============================================================
 # EDUCATIONAL DIAGRAM SEARCH
-#
-# No generic four-box diagrams are generated.
-# Alpha searches for an actual topic-specific diagram.
 # ============================================================
 
 def search_educational_diagram(topic):
@@ -1375,8 +1648,6 @@ def search_educational_diagram(topic):
 
     if not results:
         return []
-
-    # Additional check for educational diagram relevance.
 
     accepted = []
 
@@ -1402,7 +1673,6 @@ def search_educational_diagram(topic):
         words = set(title.split())
 
         if words.intersection(diagram_terms):
-
             accepted.append(item)
 
     return accepted[:2]
@@ -1504,20 +1774,13 @@ def create_image_credit(item):
     )
 
     source_url = item.get("source_url")
-
     license_url = item.get("license_url")
 
     if source_url:
-
-        credit += (
-            f" · [Source]({source_url})"
-        )
+        credit += f" · [Source]({source_url})"
 
     if license_url:
-
-        credit += (
-            f" · [Licence]({license_url})"
-        )
+        credit += f" · [Licence]({license_url})"
 
     return credit
 
@@ -1538,8 +1801,7 @@ def build_inline_answer(message, answer):
 
         return answer, "No additional visuals needed."
 
-    # Explicit AI generation is allowed only when the user
-    # actually asks to generate/create/draw an image.
+    # Explicit AI image generation.
 
     if visual_type == "ai_generation":
 
@@ -1592,7 +1854,7 @@ def build_inline_answer(message, answer):
             visual_type="photo"
         )
 
-        visual_heading = "**Related photograph:**"
+        visual_heading = "**Related image:**"
 
     if not results:
 
@@ -1600,9 +1862,6 @@ def build_inline_answer(message, answer):
             answer,
             "Text answer ready. No sufficiently relevant visual found."
         )
-
-    # Use one strong result rather than displaying
-    # several potentially unrelated images.
 
     selected = results[0]
 
@@ -1626,22 +1885,21 @@ def build_inline_answer(message, answer):
         if part.strip()
     ]
 
-    # Keep the image after the introductory paragraph.
-    # This makes it part of the explanation.
+    image_component = gr.Image(
+        value=image_path,
+        label=selected["title"],
+        show_label=True,
+        container=False,
+        height=350,
+        interactive=False
+    )
 
     if len(paragraphs) >= 2:
 
         content_parts = [
             paragraphs[0],
             visual_heading,
-            gr.Image(
-                value=image_path,
-                label=selected["title"],
-                show_label=True,
-                container=False,
-                height=350,
-                interactive=False
-            ),
+            image_component,
             create_image_credit(selected),
             "\n\n".join(paragraphs[1:])
         ]
@@ -1651,14 +1909,7 @@ def build_inline_answer(message, answer):
         content_parts = [
             answer,
             visual_heading,
-            gr.Image(
-                value=image_path,
-                label=selected["title"],
-                show_label=True,
-                container=False,
-                height=350,
-                interactive=False
-            ),
+            image_component,
             create_image_credit(selected)
         ]
 
@@ -1764,7 +2015,6 @@ def magic_upload_image(image_path):
         )
 
     upload_url = items[0]["upload_url"]
-
     file_path = items[0]["file_path"]
 
     content_type = (
@@ -2310,8 +2560,7 @@ def chat_function(
         answer
     )
 
-    # IMPORTANT:
-    # Normal AI chat never starts video generation.
+    # Ordinary AI Chat never starts video generation.
 
     if should_make_visuals(message):
 
@@ -2926,6 +3175,12 @@ Alpha AI supports:
 - Mathematics and science
 - Adaptive response lengths
 - Automatic visual selection
+- Automatic image search for general questions
+- Biology photographs and educational diagrams
+- Historical and geographical photographs
+- Space and astronomy photographs
+- Animal and wildlife photographs
+- Technology and vehicle photographs
 - Relevant openly licensed photographs
 - Educational diagram search
 - Inline visual explanations
@@ -2939,6 +3194,9 @@ Alpha AI supports:
 - MP4 downloads
 - Persistent SQLite conversation history
 
+Mathematics, physics and chemistry study questions
+remain text-only.
+
 **Powered by:**
 
 - Google Gemini
@@ -2950,10 +3208,6 @@ Alpha AI supports:
 
 Openverse images retain their creator and licence
 information.
-
-Educational diagrams are selected from relevant
-image-search results. Alpha does not present
-generic concept maps as scientific schematics.
                 """
             )
 
