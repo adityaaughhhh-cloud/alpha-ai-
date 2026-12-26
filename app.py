@@ -53,7 +53,7 @@ MAGIC_HOUR_VIDEO_MODEL = os.getenv("MAGIC_HOUR_VIDEO_MODEL", "ltx-2.5")
 MAGIC_HOUR_VIDEO_RESOLUTION = os.getenv("MAGIC_HOUR_VIDEO_RESOLUTION", "480p")
 
 DATABASE_PATH = os.getenv("DATABASE_PATH", "alpha_data/alpha.db")
-MAX_OUTPUT_TOKENS = int(os.getenv("MAX_OUTPUT_TOKENS", "4096"))
+MAX_OUTPUT_TOKENS = int(os.getenv("MAX_OUTPUT_TOKENS", "2048"))
 
 OPENVERSE_API = "https://api.openverse.org/v1/images/"
 IMAGE_FOLDER = Path(tempfile.gettempdir()) / "alpha_visuals"
@@ -219,56 +219,52 @@ def calculate_expression(expression):
 # GEMINI CHAT
 # ============================================================
 
-def generate_chat_response(history, message):
+def stream_chat_response(history, message):
+    """Stream Gemini output so the user sees the answer as it is generated."""
     if not gemini_client:
-        return "Gemini API key is not configured."
+        yield "Gemini API key is not configured."
+        return
 
     calculator_result = calculate_expression(message.strip())
     if calculator_result is not None:
-        return f"**Answer:** {calculator_result}"
+        yield f"**Answer:** {calculator_result}"
+        return
 
     contents = []
-    for item in history[-20:]:
+    # A shorter context reduces request size and latency while retaining recent context.
+    for item in history[-8:]:
         if item["role"] == "user":
-            contents.append(types.Content(
-                role="user",
-                parts=[types.Part(text=item["content"])]
-            ))
+            contents.append(types.Content(role="user", parts=[types.Part(text=item["content"])]))
         elif item["role"] == "assistant":
-            contents.append(types.Content(
-                role="model",
-                parts=[types.Part(text=item["content"])]
-            ))
+            contents.append(types.Content(role="model", parts=[types.Part(text=item["content"])]))
+    contents.append(types.Content(role="user", parts=[types.Part(text=message)]))
 
-    contents.append(types.Content(
-        role="user",
-        parts=[types.Part(text=message)]
-    ))
+    config = types.GenerateContentConfig(
+        max_output_tokens=MAX_OUTPUT_TOKENS,
+        temperature=0.5,
+    )
 
-    try:
-        response = gemini_client.models.generate_content(
-            model=GEMINI_MODEL,
-            contents=contents,
-            config=types.GenerateContentConfig(
-                max_output_tokens=MAX_OUTPUT_TOKENS,
-                temperature=0.7
-            )
-        )
-        return response.text or "No response received."
-    except Exception as first_error:
-        logger.warning("Primary Gemini model failed: %s", type(first_error).__name__)
+    for model in (GEMINI_MODEL, GEMINI_BACKUP_MODEL):
         try:
-            response = gemini_client.models.generate_content(
-                model=GEMINI_BACKUP_MODEL,
-                contents=contents,
-                config=types.GenerateContentConfig(
-                    max_output_tokens=MAX_OUTPUT_TOKENS
-                )
-            )
-            return response.text or "No response received."
-        except Exception:
-            logger.exception("Gemini backup model failed")
-            return "Alpha AI could not generate a response. Please try again later."
+            pieces = []
+            for chunk in gemini_client.models.generate_content_stream(
+                model=model, contents=contents, config=config
+            ):
+                chunk_text = getattr(chunk, "text", None)
+                if chunk_text:
+                    pieces.append(chunk_text)
+                    yield "".join(pieces)
+            if pieces:
+                return
+            yield "No response received."
+            return
+        except Exception as error:
+            logger.warning("Gemini streaming model %s failed: %s", model, type(error).__name__)
+            if model == GEMINI_BACKUP_MODEL:
+                logger.exception("Gemini backup streaming failed")
+                yield "Alpha AI could not generate a response. Please try again later."
+                return
+
 
 
 # ============================================================
@@ -293,6 +289,12 @@ DIAGRAM_INTENT = re.compile(
     r"photosynthesis|water cycle|solar system|heart|cell|"
     r"circuit|atom|molecule|human body)\b",
     re.IGNORECASE
+)
+
+SEARCH_IMAGE_INTENT = re.compile(
+    r"\b(find|search|show|display|get)\b.{0,50}\b(images?|photos?|pictures?)\b|"
+    r"\b(images?|photos?|pictures?)\b.{0,50}\b(of|for|about)\b",
+    re.IGNORECASE,
 )
 
 
@@ -557,8 +559,9 @@ def build_visuals(message):
     if not should_make_visuals(message):
         return gallery_items, ""
 
-    # Real, openly licensed images are the first choice.
-    results = search_images(message, limit=3)
+    # Network image search runs only when the user explicitly asks to find images.
+    # This prevents every ordinary question from waiting on an external image API.
+    results = search_images(message, limit=3) if SEARCH_IMAGE_INTENT.search(message) else []
     for item in results:
         local_path = download_openverse_image(item)
         if not local_path:
@@ -807,7 +810,6 @@ def check_magic_account():
 
 def chat_function(message, history, owner, conversation_id):
     history = history or []
-
     if not message or not message.strip():
         yield history, "", conversation_id, [], "Enter a message first."
         return
@@ -817,34 +819,34 @@ def chat_function(message, history, owner, conversation_id):
 
     previous_messages = load_messages(conversation_id)
     save_message(conversation_id, "user", message)
-
     history.append({"role": "user", "content": message})
+    history.append({"role": "assistant", "content": ""})
 
-    answer = generate_chat_response(previous_messages, message)
+    # Show the user's message immediately, then stream the answer token-by-token.
+    yield history, "", conversation_id, [], "Alpha is thinking..."
+
+    answer = ""
+    for partial_answer in stream_chat_response(previous_messages, message):
+        answer = partial_answer
+        history[-1]["content"] = answer
+        yield history, "", conversation_id, [], "Generating answer..."
+
+    if not answer:
+        answer = "No response received."
+        history[-1]["content"] = answer
+
     save_message(conversation_id, "assistant", answer)
-    history.append({"role": "assistant", "content": answer})
+    yield history, "", conversation_id, [], "Answer ready. Preparing requested visuals if needed..."
 
-    visual_status = "Finding relevant visuals..."
-    yield history, "", conversation_id, [], visual_status
-
-    try:
-        gallery_items, source_info = build_visuals(message)
-        if source_info:
-            visual_status = source_info
-        elif gallery_items:
-            visual_status = "Visuals are ready."
-        else:
-            visual_status = "No extra visuals were needed for this message."
-        yield history, "", conversation_id, gallery_items, visual_status
-    except Exception as error:
-        logger.exception("Visual generation failed")
-        yield (
-            history,
-            "",
-            conversation_id,
-            [],
-            f"The text answer is ready, but visuals could not be prepared: {error}",
-        )
+    # Keep image/diagram work after the text answer, so it cannot delay the answer.
+    if should_make_visuals(message):
+        try:
+            gallery_items, source_info = build_visuals(message)
+            visual_status = source_info or ("Visuals are ready." if gallery_items else "No extra visuals were needed.")
+            yield history, "", conversation_id, gallery_items, visual_status
+        except Exception as error:
+            logger.exception("Visual generation failed")
+            yield history, "", conversation_id, [], f"Text answer is ready; visuals unavailable: {error}"
 
 
 # ============================================================
