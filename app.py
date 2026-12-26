@@ -12,6 +12,7 @@ import base64
 
 from pathlib import Path
 from urllib.parse import urlparse
+from concurrent.futures import ThreadPoolExecutor
 
 import gradio as gr
 import requests
@@ -36,7 +37,13 @@ MIN_OUTPUT_TOKENS = 500
 NORMAL_OUTPUT_TOKENS = 1076
 MAX_OUTPUT_TOKENS = 2098
 
+MAX_GALLERY_IMAGES = 10
+IMAGE_DOWNLOAD_WORKERS = 6
+
+
+# ============================================================
 # GEMINI
+# ============================================================
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 
@@ -50,7 +57,10 @@ GEMINI_BACKUP_MODEL = os.getenv(
     "gemini-3.5-flash-lite"
 )
 
+
+# ============================================================
 # CLOUDFLARE
+# ============================================================
 
 CLOUDFLARE_API_TOKEN = os.getenv(
     "CLOUDFLARE_API_TOKEN",
@@ -67,7 +77,10 @@ IMAGE_MODEL = os.getenv(
     "@cf/black-forest-labs/flux-1-schnell"
 )
 
+
+# ============================================================
 # MAGIC HOUR
+# ============================================================
 
 MAGIC_HOUR_API_KEY = os.getenv(
     "MAGIC_HOUR_API_KEY",
@@ -86,18 +99,27 @@ MAGIC_HOUR_VIDEO_RESOLUTION = os.getenv(
     "480p"
 )
 
+
+# ============================================================
 # DATABASE
+# ============================================================
 
 DATABASE_PATH = os.getenv(
     "DATABASE_PATH",
     "alpha_data/alpha.db"
 )
 
-# OPENVERSE
+
+# ============================================================
+# OPENVERSE IMAGE SEARCH
+# ============================================================
 
 OPENVERSE_API = "https://api.openverse.org/v1/images/"
 
+
+# ============================================================
 # STORAGE
+# ============================================================
 
 IMAGE_FOLDER = (
     Path(tempfile.gettempdir()) / "alpha_visuals"
@@ -119,6 +141,11 @@ Path(DATABASE_PATH).parent.mkdir(
     parents=True,
     exist_ok=True
 )
+
+
+# ============================================================
+# API CLIENT
+# ============================================================
 
 gemini_client = (
     genai.Client(api_key=GEMINI_API_KEY)
@@ -423,7 +450,7 @@ def get_token_limit(message):
 
 
 # ============================================================
-# SMART VISUAL CLASSIFICATION
+# VISUAL INTENT
 # ============================================================
 
 NON_VISUAL_INTENT = re.compile(
@@ -449,10 +476,7 @@ EXPLICIT_AI_IMAGE_INTENT = re.compile(
 
 
 # ============================================================
-# SUBJECT EXCLUSION RULES
-#
-# Mathematics, physics and chemistry study questions
-# do not receive automatic visuals.
+# SUBJECT EXCLUSIONS
 # ============================================================
 
 MATH_EXCLUSION = re.compile(
@@ -490,8 +514,7 @@ CHEMISTRY_EXCLUSION = re.compile(
     r"electrochemistry|redox reaction|"
     r"periodic properties|"
     r"molecular orbital theory|"
-    r"chemical reaction|"
-    r"chemical reactions|"
+    r"chemical reaction|chemical reactions|"
     r"hydrocarbon|hydrocarbons|"
     r"iupac nomenclature|"
     r"isomerism|buffer solution|"
@@ -506,58 +529,27 @@ def is_excluded_study_question(message):
 
     text = (message or "").strip()
 
-    if MATH_EXCLUSION.search(text):
-        return True
-
-    if PHYSICS_EXCLUSION.search(text):
-        return True
-
-    if CHEMISTRY_EXCLUSION.search(text):
-        return True
-
-    return False
+    return bool(
+        MATH_EXCLUSION.search(text)
+        or PHYSICS_EXCLUSION.search(text)
+        or CHEMISTRY_EXCLUSION.search(text)
+    )
 
 
 # ============================================================
 # VISUAL TOPICS
-#
-# photo = photograph or illustration
-# diagram = educational diagram
 # ============================================================
 
 VISUAL_TOPICS = {
 
     # SPACE
 
-    "jupiter": (
-        "photo",
-        "Jupiter planet NASA photograph"
-    ),
-
-    "saturn": (
-        "photo",
-        "Saturn planet NASA photograph"
-    ),
-
-    "mars": (
-        "photo",
-        "Mars planet NASA photograph"
-    ),
-
-    "earth": (
-        "photo",
-        "Earth planet NASA photograph"
-    ),
-
-    "moon": (
-        "photo",
-        "Moon surface NASA photograph"
-    ),
-
-    "sun": (
-        "photo",
-        "Sun NASA photograph"
-    ),
+    "jupiter": ("photo", "Jupiter planet NASA photograph"),
+    "saturn": ("photo", "Saturn planet NASA photograph"),
+    "mars": ("photo", "Mars planet NASA photograph"),
+    "earth": ("photo", "Earth planet NASA photograph"),
+    "moon": ("photo", "Moon surface NASA photograph"),
+    "sun": ("photo", "Sun NASA photograph"),
 
     "solar system": (
         "diagram",
@@ -569,20 +561,9 @@ VISUAL_TOPICS = {
         "Black hole scientific astronomy illustration"
     ),
 
-    "galaxy": (
-        "photo",
-        "Galaxy astronomy photograph"
-    ),
-
-    "nebula": (
-        "photo",
-        "Nebula space photograph"
-    ),
-
-    "milky way": (
-        "photo",
-        "Milky Way galaxy photograph"
-    ),
+    "galaxy": ("photo", "Galaxy astronomy photograph"),
+    "nebula": ("photo", "Nebula space photograph"),
+    "milky way": ("photo", "Milky Way galaxy photograph"),
 
     # BIOLOGY
 
@@ -681,85 +662,22 @@ VISUAL_TOPICS = {
         "Chloroplast labelled biology diagram"
     ),
 
-    "animal": (
-        "photo",
-        "Animals wildlife mammals birds reptiles nature photography"
-    ),
-
-    "animals": (
-        "photo",
-        "Animals wildlife mammals birds reptiles nature photography"
-    ),
-
-    "wildlife": (
-        "photo",
-        "Wildlife animals nature photography"
-    ),
-
-    "bird": (
-        "photo",
-        "Bird wildlife photography"
-    ),
-
-    "birds": (
-        "photo",
-        "Bird wildlife photography"
-    ),
-
-    "tiger": (
-        "photo",
-        "Tiger wildlife photograph"
-    ),
-
-    "lion": (
-        "photo",
-        "Lion wildlife photograph"
-    ),
-
-    "elephant": (
-        "photo",
-        "Elephant wildlife photograph"
-    ),
-
-    "whale": (
-        "photo",
-        "Whale ocean wildlife photograph"
-    ),
-
-    "shark": (
-        "photo",
-        "Shark underwater wildlife photograph"
-    ),
-
-    "dog": (
-        "photo",
-        "Dog animal photograph"
-    ),
-
-    "cat": (
-        "photo",
-        "Cat animal photograph"
-    ),
-
-    "plant": (
-        "photo",
-        "Plants botanical photography"
-    ),
-
-    "plants": (
-        "photo",
-        "Plants botanical photography"
-    ),
-
-    "flower": (
-        "photo",
-        "Flower botanical photograph"
-    ),
-
-    "flowers": (
-        "photo",
-        "Flowers botanical photography"
-    ),
+    "animal": ("photo", "Animals wildlife mammals birds reptiles nature"),
+    "animals": ("photo", "Animals wildlife mammals birds reptiles nature"),
+    "wildlife": ("photo", "Wildlife animals nature photography"),
+    "bird": ("photo", "Bird wildlife photography"),
+    "birds": ("photo", "Bird wildlife photography"),
+    "tiger": ("photo", "Tiger wildlife photograph"),
+    "lion": ("photo", "Lion wildlife photograph"),
+    "elephant": ("photo", "Elephant wildlife photograph"),
+    "whale": ("photo", "Whale ocean wildlife photograph"),
+    "shark": ("photo", "Shark underwater wildlife photograph"),
+    "dog": ("photo", "Dog animal photograph"),
+    "cat": ("photo", "Cat animal photograph"),
+    "plant": ("photo", "Plants botanical photography"),
+    "plants": ("photo", "Plants botanical photography"),
+    "flower": ("photo", "Flower botanical photograph"),
+    "flowers": ("photo", "Flowers botanical photography"),
 
     # NATURE
 
@@ -768,45 +686,14 @@ VISUAL_TOPICS = {
         "Dinosaur scientific reconstruction illustration"
     ),
 
-    "fossil": (
-        "photo",
-        "Fossil photograph"
-    ),
-
-    "ocean": (
-        "photo",
-        "Ocean underwater photograph"
-    ),
-
-    "ecosystem": (
-        "photo",
-        "Natural ecosystem wildlife photograph"
-    ),
-
-    "forest": (
-        "photo",
-        "Forest nature photography"
-    ),
-
-    "desert": (
-        "photo",
-        "Desert landscape photograph"
-    ),
-
-    "mountain": (
-        "photo",
-        "Mountain landscape photography"
-    ),
-
-    "waterfall": (
-        "photo",
-        "Waterfall nature photography"
-    ),
-
-    "volcano": (
-        "photo",
-        "Volcano eruption photograph"
-    ),
+    "fossil": ("photo", "Fossil photograph"),
+    "ocean": ("photo", "Ocean underwater photograph"),
+    "ecosystem": ("photo", "Natural ecosystem wildlife photograph"),
+    "forest": ("photo", "Forest nature photography"),
+    "desert": ("photo", "Desert landscape photograph"),
+    "mountain": ("photo", "Mountain landscape photography"),
+    "waterfall": ("photo", "Waterfall nature photography"),
+    "volcano": ("photo", "Volcano eruption photograph"),
 
     # TECHNOLOGY
 
@@ -815,109 +702,32 @@ VISUAL_TOPICS = {
         "Artificial intelligence technology illustration"
     ),
 
-    "robot": (
-        "photo",
-        "Humanoid robot photograph"
-    ),
-
-    "computer": (
-        "photo",
-        "Computer technology photograph"
-    ),
-
-    "smartphone": (
-        "photo",
-        "Smartphone technology photograph"
-    ),
-
-    "internet": (
-        "photo",
-        "Internet technology network illustration"
-    ),
-
-    "satellite": (
-        "photo",
-        "Satellite in space photograph"
-    ),
-
-    "rocket": (
-        "photo",
-        "Rocket launch photograph"
-    ),
+    "robot": ("photo", "Humanoid robot photograph"),
+    "computer": ("photo", "Computer technology photograph"),
+    "smartphone": ("photo", "Smartphone technology photograph"),
+    "internet": ("photo", "Internet technology network illustration"),
+    "satellite": ("photo", "Satellite in space photograph"),
+    "rocket": ("photo", "Rocket launch photograph"),
 
     # VEHICLES
 
-    "lamborghini": (
-        "photo",
-        "Lamborghini sports car photograph"
-    ),
+    "lamborghini": ("photo", "Lamborghini sports car photograph"),
+    "bugatti": ("photo", "Bugatti sports car photograph"),
+    "rolls royce": ("photo", "Rolls Royce luxury car photograph"),
+    "ferrari": ("photo", "Ferrari sports car photograph"),
+    "bmw": ("photo", "BMW car photograph"),
+    "airplane": ("photo", "Airplane aviation photograph"),
+    "helicopter": ("photo", "Helicopter aviation photograph"),
+    "ship": ("photo", "Ship ocean photograph"),
 
-    "bugatti": (
-        "photo",
-        "Bugatti sports car photograph"
-    ),
+    # PLACES
 
-    "rolls royce": (
-        "photo",
-        "Rolls Royce luxury car photograph"
-    ),
-
-    "ferrari": (
-        "photo",
-        "Ferrari sports car photograph"
-    ),
-
-    "bmw": (
-        "photo",
-        "BMW car photograph"
-    ),
-
-    "airplane": (
-        "photo",
-        "Airplane aviation photograph"
-    ),
-
-    "helicopter": (
-        "photo",
-        "Helicopter aviation photograph"
-    ),
-
-    "ship": (
-        "photo",
-        "Ship ocean photograph"
-    ),
-
-    # PLACES AND GEOGRAPHY
-
-    "india": (
-        "photo",
-        "India landmarks landscape photography"
-    ),
-
-    "norway": (
-        "photo",
-        "Norway landscape fjords photography"
-    ),
-
-    "paris": (
-        "photo",
-        "Paris Eiffel Tower city photograph"
-    ),
-
-    "london": (
-        "photo",
-        "London city landmark photograph"
-    ),
-
-    "new york": (
-        "photo",
-        "New York City skyline photograph"
-    ),
-
-    "earthquake": (
-        "photo",
-        "Earthquake geological photography"
-    ),
+    "india": ("photo", "India landmarks landscape photography"),
+    "norway": ("photo", "Norway landscape fjords photography"),
+    "paris": ("photo", "Paris Eiffel Tower city photograph"),
+    "london": ("photo", "London city landmark photograph"),
+    "new york": ("photo", "New York City skyline photograph"),
+    "earthquake": ("photo", "Earthquake geological photography"),
 
     # HISTORY
 
@@ -1049,16 +859,12 @@ def classify_visual_request(message):
             "query": ""
         }
 
-    # Greetings remain text-only.
-
     if NON_VISUAL_INTENT.match(text):
 
         return {
             "type": "none",
             "query": ""
         }
-
-    # Direct arithmetic calculations remain text-only.
 
     if calculate_expression(text) is not None:
 
@@ -1067,8 +873,6 @@ def classify_visual_request(message):
             "query": ""
         }
 
-    # Exclude mathematics, physics and chemistry study questions.
-
     if is_excluded_study_question(text):
 
         return {
@@ -1076,16 +880,14 @@ def classify_visual_request(message):
             "query": ""
         }
 
-    # Explicit image generation.
+    # AI image generation is handled only in its own tab.
 
     if EXPLICIT_AI_IMAGE_INTENT.search(text):
 
         return {
-            "type": "ai_generation",
-            "query": text
+            "type": "none",
+            "query": ""
         }
-
-    # Explicit image search.
 
     if SEARCH_IMAGE_INTENT.search(text):
 
@@ -1093,8 +895,6 @@ def classify_visual_request(message):
             "type": "photo",
             "query": image_search_query(text)
         }
-
-    # Biology and other recognised topics.
 
     topic, details = detect_visual_topic(text)
 
@@ -1108,9 +908,7 @@ def classify_visual_request(message):
             "topic": topic
         }
 
-    # DEFAULT:
-    # Other general questions automatically receive
-    # a relevant image search.
+    # General questions receive automatic image search.
 
     return {
         "type": "photo",
@@ -1120,23 +918,9 @@ def classify_visual_request(message):
 
 def should_make_visuals(message):
 
-    classification = classify_visual_request(
+    return classify_visual_request(
         message
-    )
-
-    return classification["type"] in (
-        "photo",
-        "diagram",
-        "ai_generation"
-    )
-
-
-def should_generate_ai_image(message):
-
-    return (
-        classify_visual_request(message)["type"]
-        == "ai_generation"
-    )
+    )["type"] in ("photo", "diagram")
 
 
 # ============================================================
@@ -1209,10 +993,9 @@ Your tagline is THINK BEYOND LIMITS.
 
 RESPONSE LENGTH:
 - Use up to 500 tokens for simple questions.
-- Use approximately 1,076 tokens for normal detailed questions.
+- Use approximately 1,076 tokens for normal questions.
 - Use up to 2,098 tokens for complex questions.
-- Do not add unnecessary information to increase length.
-- Short greetings and calculations should remain short.
+- Do not add unnecessary information.
 
 ANSWER QUALITY:
 - Give accurate and useful answers.
@@ -1230,11 +1013,11 @@ EDUCATIONAL ANSWERS:
 - Distinguish scientific facts from theories.
 
 VISUAL ANSWERS:
-- The application may insert relevant photographs
-  or educational diagrams after your answer begins.
-- Do not claim that you personally generated or
-  displayed an image.
-- Do not add fake image links.
+- The application may search for and display
+  relevant images after the text answer.
+- Do not claim that you personally generated
+  or displayed an image.
+- Do not invent image links.
 - Focus on explaining the actual topic.
 
 IDENTITY:
@@ -1244,9 +1027,9 @@ You are Alpha AI, not another AI assistant.
     if visual_request:
 
         instruction += """
-This question may receive a relevant visual.
-Write the explanation naturally so that a relevant
-image can be inserted after the introductory paragraph.
+This question may receive relevant photographs
+or educational diagrams after your answer.
+Write the explanation naturally.
 """
 
     config = types.GenerateContentConfig(
@@ -1315,7 +1098,7 @@ image can be inserted after the introductory paragraph.
 
 
 # ============================================================
-# OPENVERSE SEARCH AND RELEVANCE RANKING
+# OPENVERSE IMAGE SEARCH
 # ============================================================
 
 def get_item_text(item):
@@ -1340,6 +1123,10 @@ def get_item_text(item):
         " ".join(parts)
     )
 
+
+# ============================================================
+# IMAGE RELEVANCE RANKING
+# ============================================================
 
 def score_image_relevance(item, query, visual_type):
 
@@ -1386,29 +1173,42 @@ def score_image_relevance(item, query, visual_type):
         if item_words.intersection(diagram_words):
             score += 0.4
         else:
-            score -= 0.4
+            score -= 0.25
 
     return score
 
 
-def search_images(query, limit=5, visual_type="photo"):
+# ============================================================
+# MULTIPLE IMAGE SEARCH
+# ============================================================
+
+def search_images(
+    query,
+    limit=MAX_GALLERY_IMAGES,
+    visual_type="photo"
+):
 
     try:
+
+        limit = min(
+            max(int(limit), 1),
+            MAX_GALLERY_IMAGES
+        )
+
+        # Request more results so relevance ranking
+        # has a larger selection to work with.
 
         response = requests.get(
             OPENVERSE_API,
             params={
                 "q": query[:180],
-                "page_size": min(
-                    max(int(limit), 1),
-                    10
-                ),
+                "page_size": 20,
                 "mature": "false"
             },
             headers={
                 "User-Agent": "AlphaAI/1.0"
             },
-            timeout=5
+            timeout=8
         )
 
         response.raise_for_status()
@@ -1442,9 +1242,9 @@ def search_images(query, limit=5, visual_type="photo"):
             )
 
             minimum_score = (
-                0.35
+                0.15
                 if visual_type == "diagram"
-                else 0.25
+                else 0.10
             )
 
             if score < minimum_score:
@@ -1465,7 +1265,25 @@ def search_images(query, limit=5, visual_type="photo"):
             reverse=True
         )
 
-        return usable[:limit]
+        # Avoid returning duplicate image URLs.
+
+        unique = []
+        seen_urls = set()
+
+        for item in usable:
+
+            url = item["image_url"]
+
+            if url in seen_urls:
+                continue
+
+            seen_urls.add(url)
+            unique.append(item)
+
+            if len(unique) >= limit:
+                break
+
+        return unique
 
     except Exception as error:
 
@@ -1475,6 +1293,67 @@ def search_images(query, limit=5, visual_type="photo"):
         )
 
         return []
+
+
+# ============================================================
+# EDUCATIONAL DIAGRAM SEARCH
+# ============================================================
+
+def search_educational_diagram(topic):
+
+    results = search_images(
+        topic,
+        limit=MAX_GALLERY_IMAGES,
+        visual_type="diagram"
+    )
+
+    if not results:
+        return []
+
+    diagram_terms = {
+        "diagram",
+        "labelled",
+        "labeled",
+        "anatomy",
+        "structure",
+        "educational",
+        "scientific",
+        "illustration",
+        "chart",
+        "schematic",
+        "biology",
+        "medical"
+    }
+
+    accepted = []
+
+    for item in results:
+
+        title = normalize_text(
+            item.get("title", "")
+        )
+
+        description = get_item_text(item)
+
+        words = set(
+            (title + " " + description).split()
+        )
+
+        # Prioritize educational-looking results,
+        # but do not discard every result that
+        # lacks the word "diagram" in its title.
+
+        if words.intersection(diagram_terms):
+            item["score"] += 0.3
+
+        accepted.append(item)
+
+    accepted.sort(
+        key=lambda item: item["score"],
+        reverse=True
+    )
+
+    return accepted[:MAX_GALLERY_IMAGES]
 
 
 # ============================================================
@@ -1497,7 +1376,7 @@ def download_openverse_image(item):
             headers={
                 "User-Agent": "AlphaAI/1.0"
             },
-            timeout=5,
+            timeout=8,
             stream=True
         )
 
@@ -1511,9 +1390,23 @@ def download_openverse_image(item):
         if not content_type.startswith("image/"):
             return None
 
-        content = response.content
+        content = bytearray()
 
-        if not content or len(content) > 12 * 1024 * 1024:
+        max_size = 12 * 1024 * 1024
+
+        for chunk in response.iter_content(
+            chunk_size=64 * 1024
+        ):
+
+            if not chunk:
+                continue
+
+            content.extend(chunk)
+
+            if len(content) > max_size:
+                return None
+
+        if not content:
             return None
 
         path = IMAGE_FOLDER / (
@@ -1549,6 +1442,62 @@ def download_openverse_image(item):
         )
 
         return None
+
+
+# ============================================================
+# DOWNLOAD MULTIPLE IMAGES SIMULTANEOUSLY
+# ============================================================
+
+def download_multiple_images(results):
+
+    if not results:
+        return []
+
+    downloaded = []
+
+    with ThreadPoolExecutor(
+        max_workers=IMAGE_DOWNLOAD_WORKERS
+    ) as executor:
+
+        paths = list(
+            executor.map(
+                download_openverse_image,
+                results
+            )
+        )
+
+    for item, path in zip(results, paths):
+
+        if not path:
+            continue
+
+        caption_parts = [
+            item.get("title", "Image"),
+            item.get("creator", "Creator not listed"),
+            item.get("license", "Licence not listed")
+        ]
+
+        caption = " | ".join(
+            part
+            for part in caption_parts
+            if part
+        )
+
+        source_url = item.get("source_url")
+
+        if source_url:
+            caption += f"\nSource: {source_url}"
+
+        license_url = item.get("license_url")
+
+        if license_url:
+            caption += f"\nLicence: {license_url}"
+
+        downloaded.append(
+            (path, caption)
+        )
+
+    return downloaded
 
 
 # ============================================================
@@ -1632,50 +1581,6 @@ def merge_three_images(image_paths, output_path=None):
     )
 
     return str(output_path)
-
-
-# ============================================================
-# EDUCATIONAL DIAGRAM SEARCH
-# ============================================================
-
-def search_educational_diagram(topic):
-
-    results = search_images(
-        topic,
-        limit=8,
-        visual_type="diagram"
-    )
-
-    if not results:
-        return []
-
-    accepted = []
-
-    diagram_terms = {
-        "diagram",
-        "labelled",
-        "labeled",
-        "anatomy",
-        "structure",
-        "educational",
-        "scientific",
-        "illustration",
-        "chart",
-        "schematic"
-    }
-
-    for item in results:
-
-        title = normalize_text(
-            item.get("title", "")
-        )
-
-        words = set(title.split())
-
-        if words.intersection(diagram_terms):
-            accepted.append(item)
-
-    return accepted[:2]
 
 
 # ============================================================
@@ -1786,7 +1691,7 @@ def create_image_credit(item):
 
 
 # ============================================================
-# SMART INLINE VISUAL ANSWERS
+# MULTIPLE IMAGE GALLERY
 # ============================================================
 
 def build_inline_answer(message, answer):
@@ -1799,44 +1704,24 @@ def build_inline_answer(message, answer):
 
     if visual_type == "none":
 
-        return answer, "No additional visuals needed."
+        return (
+            [],
+            "No additional visuals needed."
+        )
 
-    # Explicit AI image generation.
+    query = classification.get(
+        "query",
+        ""
+    )
 
-    if visual_type == "ai_generation":
+    if not query:
 
-        try:
+        return (
+            [],
+            "No image-search query was available."
+        )
 
-            flux_path = generate_image(
-                message
-            )
-
-            return [
-                answer,
-                "**AI-generated illustration:**",
-                gr.Image(
-                    value=flux_path,
-                    label="Alpha AI Image",
-                    show_label=True,
-                    container=False,
-                    height=350,
-                    interactive=False
-                )
-            ], "AI-generated illustration ready."
-
-        except Exception as error:
-
-            logger.warning(
-                "FLUX generation failed: %s",
-                error
-            )
-
-            return (
-                answer,
-                "Text answer ready. Image generation unavailable."
-            )
-
-    query = classification["query"]
+    # Search for educational diagrams.
 
     if visual_type == "diagram":
 
@@ -1844,78 +1729,45 @@ def build_inline_answer(message, answer):
             query
         )
 
-        visual_heading = "**Educational diagram:**"
+        visual_label = "educational diagrams"
+
+    # Search for ordinary photographs.
 
     else:
 
         results = search_images(
             query,
-            limit=5,
+            limit=MAX_GALLERY_IMAGES,
             visual_type="photo"
         )
 
-        visual_heading = "**Related image:**"
+        visual_label = "related images"
 
     if not results:
 
         return (
-            answer,
-            "Text answer ready. No sufficiently relevant visual found."
+            [],
+            "Text answer ready. No relevant images were found."
         )
 
-    selected = results[0]
+    # Download up to 10 images concurrently.
 
-    image_path = download_openverse_image(
-        selected
+    gallery_items = download_multiple_images(
+        results
     )
 
-    if not image_path:
+    if not gallery_items:
 
         return (
-            answer,
-            "Text answer ready. The selected image could not be loaded."
+            [],
+            "Text answer ready. Images could not be downloaded."
         )
 
-    paragraphs = [
-        part.strip()
-        for part in re.split(
-            r"\n\s*\n",
-            answer.strip()
-        )
-        if part.strip()
-    ]
-
-    image_component = gr.Image(
-        value=image_path,
-        label=selected["title"],
-        show_label=True,
-        container=False,
-        height=350,
-        interactive=False
-    )
-
-    if len(paragraphs) >= 2:
-
-        content_parts = [
-            paragraphs[0],
-            visual_heading,
-            image_component,
-            create_image_credit(selected),
-            "\n\n".join(paragraphs[1:])
-        ]
-
-    else:
-
-        content_parts = [
-            answer,
-            visual_heading,
-            image_component,
-            create_image_credit(selected)
-        ]
+    count = len(gallery_items)
 
     return (
-        content_parts,
-        f"Visual answer ready. Added one relevant {visual_type}."
+        gallery_items,
+        f"Found {count} relevant {visual_label}."
     )
 
 
@@ -2525,6 +2377,8 @@ def chat_function(
 
     answer = ""
 
+    # Stream the text answer first.
+
     for partial_answer in stream_chat_response(
         previous_messages,
         message
@@ -2560,40 +2414,31 @@ def chat_function(
         answer
     )
 
-    # Ordinary AI Chat never starts video generation.
+    # Image searching happens after text generation.
+    # It never starts video generation.
 
     if should_make_visuals(message):
 
         try:
 
-            inline_content, visual_status = build_inline_answer(
+            gallery_items, visual_status = build_inline_answer(
                 message,
                 answer
-            )
-
-            history[-1] = gr.ChatMessage(
-                role="assistant",
-                content=inline_content
             )
 
             yield (
                 history,
                 "",
                 conversation_id,
-                [],
+                gallery_items,
                 visual_status
             )
 
         except Exception:
 
             logger.exception(
-                "Inline visual generation failed"
+                "Image search failed"
             )
-
-            history[-1] = {
-                "role": "assistant",
-                "content": answer
-            }
 
             yield (
                 history,
@@ -2659,7 +2504,7 @@ def select_chat(conversation_id):
         conversation_id,
         [],
         "Previous text conversation restored. "
-        "Inline images are fetched again for new questions."
+        "Images are fetched again for new questions."
     )
 
 
@@ -2735,6 +2580,10 @@ CUSTOM_CSS = """
 button {
     border-radius: 10px !important;
 }
+
+#visual-gallery {
+    border-radius: 14px;
+}
 """
 
 
@@ -2743,7 +2592,9 @@ button {
 # ============================================================
 
 with gr.Blocks(
-    title="Alpha AI - Think Beyond Limits"
+    title="Alpha AI - Think Beyond Limits",
+    css=CUSTOM_CSS,
+    theme=gr.themes.Soft()
 ) as demo:
 
     owner_state = gr.State(
@@ -2766,9 +2617,9 @@ with gr.Blocks(
 
     with gr.Tabs():
 
-        # ----------------------------------------------------
+        # ====================================================
         # AI CHAT
-        # ----------------------------------------------------
+        # ====================================================
 
         with gr.Tab("AI Chat"):
 
@@ -2796,17 +2647,20 @@ with gr.Blocks(
                     "New Chat"
                 )
 
+            # MULTIPLE IMAGE GALLERY
+
             visual_gallery = gr.Gallery(
-                label="Additional Visuals",
+                label="Images found by Alpha",
                 columns=2,
                 height="auto",
                 object_fit="contain",
                 allow_preview=True,
-                visible=False
+                visible=True,
+                elem_id="visual-gallery"
             )
 
             visual_status = gr.Textbox(
-                label="Visual status",
+                label="Image Search Status",
                 lines=2,
                 interactive=False
             )
@@ -2923,9 +2777,9 @@ with gr.Blocks(
                 ]
             )
 
-        # ----------------------------------------------------
+        # ====================================================
         # AI IMAGE GENERATOR
-        # ----------------------------------------------------
+        # ====================================================
 
         with gr.Tab("AI Image Generator"):
 
@@ -2976,9 +2830,9 @@ with gr.Blocks(
                 ]
             )
 
-        # ----------------------------------------------------
+        # ====================================================
         # AI VIDEO GENERATOR
-        # ----------------------------------------------------
+        # ====================================================
 
         with gr.Tab("AI Video Generator"):
 
@@ -3107,9 +2961,9 @@ with gr.Blocks(
                 concurrency_id="alpha_video"
             )
 
-        # ----------------------------------------------------
+        # ====================================================
         # RECOVER VIDEO
-        # ----------------------------------------------------
+        # ====================================================
 
         with gr.Tab("Recover Video"):
 
@@ -3156,9 +3010,9 @@ with gr.Blocks(
                 concurrency_id="alpha_video"
             )
 
-        # ----------------------------------------------------
+        # ====================================================
         # ABOUT ALPHA
-        # ----------------------------------------------------
+        # ====================================================
 
         with gr.Tab("About Alpha"):
 
@@ -3175,7 +3029,9 @@ Alpha AI supports:
 - Mathematics and science
 - Adaptive response lengths
 - Automatic visual selection
-- Automatic image search for general questions
+- Automatic multiple-image search
+- Up to 10 image results per search
+- Image relevance ranking
 - Biology photographs and educational diagrams
 - Historical and geographical photographs
 - Space and astronomy photographs
@@ -3183,7 +3039,7 @@ Alpha AI supports:
 - Technology and vehicle photographs
 - Relevant openly licensed photographs
 - Educational diagram search
-- Inline visual explanations
+- Multiple-image gallery
 - Creator and licence attribution
 - Cloudflare FLUX image generation
 - Magic Hour text-to-video generation
@@ -3196,6 +3052,9 @@ Alpha AI supports:
 
 Mathematics, physics and chemistry study questions
 remain text-only.
+
+Normal AI Chat does not automatically generate
+AI images or videos.
 
 **Powered by:**
 
@@ -3225,7 +3084,5 @@ if __name__ == "__main__":
     demo.launch(
         server_name="0.0.0.0",
         server_port=PORT,
-        show_error=True,
-        theme=gr.themes.Soft(),
-        css=CUSTOM_CSS
+        show_error=True
     )
