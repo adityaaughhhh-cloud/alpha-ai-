@@ -300,6 +300,143 @@ def delete_conversation(conversation_id):
 
 
 # ============================================================
+# FEATURE 1: UNIVERSAL SPELLING AND QUESTION CORRECTION
+# ============================================================
+
+def correct_user_question(message, history=None):
+
+    original = (message or "").strip()
+
+    if not original:
+        return original
+
+    if not gemini_client:
+        return original
+
+    history = history or []
+
+    recent_context = []
+
+    for item in history[-4:]:
+
+        role = item.get("role", "")
+        content = item.get("content", "")
+
+        if isinstance(content, str) and content.strip():
+
+            recent_context.append(
+                f"{role}: {content[:500]}"
+            )
+
+    context_text = "\n".join(recent_context)
+
+    correction_prompt = f"""
+You are a universal spelling, grammar and language
+normalization engine.
+
+Your task is ONLY to correct and normalize the user's
+message. Do NOT answer the question.
+
+RULES:
+
+1. Correct spelling mistakes in any language you can
+   confidently identify.
+
+2. Correct typing mistakes and obvious grammar errors.
+
+3. Understand incorrectly spelled names, scientific
+   terminology, countries, cities, planets, historical
+   people and technical words.
+
+4. Understand imperfect English and informal writing.
+
+5. Preserve the user's original meaning and intention.
+
+6. Do not add information that the user did not request.
+
+7. Preserve numbers, equations, code, URLs and quoted text.
+
+8. Do not translate the message unless translation
+   is explicitly requested.
+
+9. If the original wording is already correct,
+   return it unchanged.
+
+10. If a word is ambiguous, do not guess.
+    Preserve the original wording.
+
+11. Do not answer the user's question.
+
+12. Return ONLY the corrected message.
+    Do not include explanations or quotation marks.
+
+Previous conversation context:
+{context_text}
+
+Original user message:
+{original}
+"""
+
+    models = [
+        GEMINI_FAST_MODEL,
+        GEMINI_MODEL,
+        GEMINI_BACKUP_MODEL
+    ]
+
+    seen = set()
+
+    for model in models:
+
+        if not model or model in seen:
+            continue
+
+        seen.add(model)
+
+        try:
+
+            response = gemini_client.models.generate_content(
+                model=model,
+                contents=correction_prompt,
+                config=types.GenerateContentConfig(
+                    temperature=0.0,
+                    max_output_tokens=500
+                )
+            )
+
+            corrected = (
+                getattr(response, "text", "") or ""
+            ).strip()
+
+            corrected = corrected.strip('"').strip("'")
+
+            if corrected:
+
+                # Prevent unexpectedly long or malformed
+                # model responses from replacing the input.
+
+                if len(corrected) <= max(
+                    len(original) * 3,
+                    1000
+                ):
+
+                    logger.info(
+                        "Question normalization completed."
+                    )
+
+                    return corrected
+
+        except Exception as error:
+
+            logger.warning(
+                "Question correction failed on %s: %s",
+                model,
+                type(error).__name__
+            )
+
+    return original
+
+
+# ============================================================
 # SAFE CALCULATOR
 # ============================================================
 
@@ -725,10 +862,6 @@ def classify_visual_request(message):
             "topic": topic
         }
 
-    # Single-word questions such as Jupiter are supported.
-    # Ordinary longer questions do not automatically trigger
-    # unnecessary image searches.
-
     if len(text.split()) <= 3:
 
         return {
@@ -902,7 +1035,6 @@ def build_multi_search_queries(
             seen.add(key)
             unique.append(item)
 
-    # Limit requests for faster performance.
     return unique[:5]
 
 
@@ -1141,7 +1273,9 @@ def search_wikimedia_once(query, limit=15):
                     "descriptionurl", ""
                 ),
 
-                "tags": []
+                "tags": [],
+
+                "image_source": "Wikimedia Commons"
             })
 
         return results
@@ -1150,6 +1284,129 @@ def search_wikimedia_once(query, limit=15):
 
         logger.warning(
             "Wikimedia search failed: %s",
+            type(error).__name__
+        )
+
+        return []
+
+
+# ============================================================
+# FEATURE 2: NASA IMAGE SEARCH
+# ============================================================
+
+NASA_API = "https://images-api.nasa.gov/search"
+
+
+def search_nasa_once(query, limit=15):
+
+    try:
+
+        response = requests.get(
+            NASA_API,
+            params={
+                "q": query[:180],
+                "media_type": "image",
+                "page_size": limit
+            },
+            headers={
+                "User-Agent": "AlphaAI/2.0"
+            },
+            timeout=REQUEST_TIMEOUT
+        )
+
+        response.raise_for_status()
+
+        data = response.json()
+
+        collection = data.get(
+            "collection", {}
+        )
+
+        items = collection.get(
+            "items", []
+        )
+
+        results = []
+
+        for item in items:
+
+            metadata = (
+                item.get("data") or [{}]
+            )[0]
+
+            links = item.get("links") or []
+
+            image_url = None
+
+            for link in links:
+
+                if (
+                    link.get("rel") == "preview"
+                    and link.get("href")
+                ):
+
+                    image_url = link["href"]
+                    break
+
+            if not image_url:
+                continue
+
+            nasa_id = metadata.get(
+                "nasa_id", ""
+            )
+
+            title = metadata.get(
+                "title", "NASA image"
+            )
+
+            description = metadata.get(
+                "description", ""
+            )
+
+            photographer = metadata.get(
+                "photographer"
+            ) or metadata.get(
+                "center", "NASA"
+            )
+
+            source_url = (
+                f"https://images.nasa.gov/details/{nasa_id}"
+                if nasa_id else ""
+            )
+
+            results.append({
+
+                "image_url": image_url,
+
+                "title": title,
+
+                "description": description,
+
+                "creator": photographer,
+
+                "license": (
+                    "NASA media usage policy; "
+                    "check item-specific restrictions"
+                ),
+
+                "license_url": (
+                    "https://www.nasa.gov/nasa-brand-center/"
+                    "images-and-media/"
+                ),
+
+                "source_url": source_url,
+
+                "tags": [],
+
+                "image_source": "NASA"
+            })
+
+        return results
+
+    except Exception as error:
+
+        logger.warning(
+            "NASA search failed: %s",
             type(error).__name__
         )
 
@@ -1181,7 +1438,9 @@ def normalize_openverse_result(item):
 
         "source_url": item.get("foreign_landing_url") or "",
 
-        "tags": item.get("tags", [])
+        "tags": item.get("tags", []),
+
+        "image_source": "Openverse"
     }
 
 
@@ -1206,8 +1465,6 @@ def search_images(
 
     all_results = []
 
-    # Search sources concurrently.
-
     with ThreadPoolExecutor(
         max_workers=IMAGE_SEARCH_WORKERS
     ) as executor:
@@ -1227,6 +1484,14 @@ def search_images(
             futures.append(
                 executor.submit(
                     search_wikimedia_once,
+                    search_query,
+                    12
+                )
+            )
+
+            futures.append(
+                executor.submit(
+                    search_nasa_once,
                     search_query,
                     12
                 )
@@ -1416,7 +1681,8 @@ def download_multiple_images(results):
         caption = " | ".join([
             item.get("title", "Image"),
             item.get("creator", "Creator not listed"),
-            item.get("license", "Licence not listed")
+            item.get("license", "Licence not listed"),
+            item.get("image_source", "Image source")
         ])
 
         if item.get("source_url"):
@@ -1454,14 +1720,22 @@ def create_inline_image_markdown(results, maximum=2):
         source = item.get("source_url", "")
         license_name = item.get("license", "")
         creator = item.get("creator", "")
+        image_source = item.get("image_source", "")
 
         block = (
             f"\n\n![{title}]({image_url})\n\n"
-            f"*{title} — {creator} — {license_name}*"
+            f"*{title} — {creator} — "
+            f"{license_name} — {image_source}*"
         )
 
         if source:
             block += f" · [Original source]({source})"
+
+        if item.get("license_url"):
+            block += (
+                f" · [Licence information]"
+                f"({item['license_url']})"
+            )
 
         blocks.append(block)
 
@@ -1480,9 +1754,6 @@ def insert_inline_visuals(answer, results):
 
     if not inline:
         return answer
-
-    # Insert after the first paragraph, so the image
-    # appears within the answer rather than before it.
 
     paragraphs = answer.split("\n\n", 1)
 
@@ -1544,7 +1815,7 @@ def build_inline_answer(message, answer):
     return (
         gallery,
         updated_answer,
-        f"Found {len(results)} {label}."
+        f"Found {len(gallery)} downloadable {label}."
     )
 
 
@@ -1753,6 +2024,11 @@ You are Alpha AI, not another AI assistant.
 VISUALS:
 The application may insert relevant real images after
 the text response. Do not claim to have generated them.
+
+QUESTION CORRECTION:
+The user's question may already have been normalized
+to correct spelling and grammar. Answer the corrected
+question while preserving the user's original intention.
 """
 
 
@@ -1773,9 +2049,6 @@ def stream_chat_response(history, message):
         return
 
     contents = []
-
-    # Keep the most recent eight messages for speed
-    # while preserving conversational context.
 
     for item in history[-8:]:
 
@@ -2455,6 +2728,8 @@ def chat_function(
         conversation_id
     )
 
+    # Store the original question for chat history.
+
     save_message(
         conversation_id,
         "user",
@@ -2476,14 +2751,34 @@ def chat_function(
         "",
         conversation_id,
         [],
-        "Alpha Fast Engine is starting..."
+        "Alpha is checking your question..."
     )
+
+    # ========================================================
+    # UNIVERSAL QUESTION CORRECTION
+    # ========================================================
+
+    understood_message = correct_user_question(
+        message,
+        previous_messages
+    )
+
+    if not understood_message:
+        understood_message = message
+
+    logger.info(
+        "Original question received and normalized."
+    )
+
+    # ========================================================
+    # GENERATE ANSWER USING CORRECTED QUESTION
+    # ========================================================
 
     answer = ""
 
     for partial_answer in stream_chat_response(
         previous_messages,
-        message
+        understood_message
     ):
 
         answer = partial_answer
@@ -2505,13 +2800,14 @@ def chat_function(
 
         answer = "No response received."
 
-    # Search for images after the text answer.
-    # Never start video generation from normal chat.
+    # ========================================================
+    # IMAGE SEARCH USING CORRECTED QUESTION
+    # ========================================================
 
     gallery_items = []
     visual_status = "Answer ready."
 
-    if should_make_visuals(message):
+    if should_make_visuals(understood_message):
 
         try:
 
@@ -2520,7 +2816,7 @@ def chat_function(
                 answer,
                 visual_status
             ) = build_inline_answer(
-                message,
+                understood_message,
                 answer
             )
 
@@ -2533,6 +2829,10 @@ def chat_function(
             visual_status = (
                 "Text answer ready. Images unavailable."
             )
+
+    # ========================================================
+    # SAVE FINAL RESPONSE
+    # ========================================================
 
     history[-1] = {
         "role": "assistant",
@@ -2939,8 +3239,11 @@ with gr.Blocks(
                 """
 ## 🖼️ Image Search and Image Merger
 
-Search for real images through Openverse and
-Wikimedia Commons.
+Search real images through:
+
+- Openverse
+- Wikimedia Commons
+- NASA Images API
 
 You can also combine up to three images.
 """
@@ -2974,10 +3277,19 @@ You can also combine up to three images.
 
                     return [], "Enter a search topic."
 
+                # Correct spelling before searching all sources.
+
+                corrected_query = correct_user_question(
+                    query
+                )
+
+                if not corrected_query:
+                    corrected_query = query
+
                 results = search_images(
-                    query,
+                    corrected_query,
                     limit=MAX_GALLERY_IMAGES,
-                    topic=query
+                    topic=corrected_query
                 )
 
                 gallery = download_multiple_images(
@@ -2986,7 +3298,11 @@ You can also combine up to three images.
 
                 return (
                     gallery,
-                    f"Found {len(gallery)} downloadable images."
+                    (
+                        f"Search: {corrected_query}\n"
+                        f"Found {len(gallery)} downloadable images "
+                        "from Openverse, Wikimedia and NASA."
+                    )
                 )
 
             manual_search_button.click(
@@ -3242,6 +3558,8 @@ create another video.
 - Fast model routing
 - Adaptive response lengths
 - Streaming responses
+- Universal spelling correction
+- Grammar and typing correction
 - Unicode emoji support
 - Conversation history
 
@@ -3255,6 +3573,8 @@ create another video.
 ### 🌍 Real Image Search
 - Openverse image search
 - Wikimedia Commons search
+- NASA Images API search
+- Three-source image search
 - Multi-query search
 - Concurrent search
 - Image relevance ranking
@@ -3289,6 +3609,7 @@ create another video.
 - Google Gemini
 - Openverse
 - Wikimedia Commons
+- NASA Images API
 - Python
 - Pillow
 - Cloudflare Workers AI
