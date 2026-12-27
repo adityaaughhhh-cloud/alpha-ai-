@@ -12,7 +12,7 @@ import base64
 
 from pathlib import Path
 from urllib.parse import urlparse
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import gradio as gr
 import requests
@@ -39,10 +39,13 @@ MAX_OUTPUT_TOKENS = 4096
 
 MAX_GALLERY_IMAGES = 10
 IMAGE_DOWNLOAD_WORKERS = 6
+IMAGE_SEARCH_WORKERS = 8
+
+REQUEST_TIMEOUT = 12
 
 
 # ============================================================
-# GEMINI CONFIGURATION
+# GEMINI
 # ============================================================
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
@@ -62,19 +65,22 @@ GEMINI_BACKUP_MODEL = os.getenv(
     "gemini-3.5-flash-lite"
 )
 
+gemini_client = (
+    genai.Client(api_key=GEMINI_API_KEY)
+    if GEMINI_API_KEY else None
+)
+
 
 # ============================================================
 # CLOUDFLARE
 # ============================================================
 
 CLOUDFLARE_API_TOKEN = os.getenv(
-    "CLOUDFLARE_API_TOKEN",
-    ""
+    "CLOUDFLARE_API_TOKEN", ""
 )
 
 CLOUDFLARE_ACCOUNT_ID = os.getenv(
-    "CLOUDFLARE_ACCOUNT_ID",
-    ""
+    "CLOUDFLARE_ACCOUNT_ID", ""
 )
 
 IMAGE_MODEL = os.getenv(
@@ -88,8 +94,7 @@ IMAGE_MODEL = os.getenv(
 # ============================================================
 
 MAGIC_HOUR_API_KEY = os.getenv(
-    "MAGIC_HOUR_API_KEY",
-    ""
+    "MAGIC_HOUR_API_KEY", ""
 )
 
 MAGIC_HOUR_BASE_URL = "https://api.magichour.ai"
@@ -106,7 +111,7 @@ MAGIC_HOUR_VIDEO_RESOLUTION = os.getenv(
 
 
 # ============================================================
-# DATABASE
+# DATABASE AND STORAGE
 # ============================================================
 
 DATABASE_PATH = os.getenv(
@@ -114,54 +119,20 @@ DATABASE_PATH = os.getenv(
     "alpha_data/alpha.db"
 )
 
-
-# ============================================================
-# OPENVERSE
-# ============================================================
-
-OPENVERSE_API = "https://api.openverse.org/v1/images/"
-
-
-# ============================================================
-# STORAGE
-# ============================================================
-
 IMAGE_FOLDER = (
     Path(tempfile.gettempdir()) / "alpha_visuals"
 )
 
-IMAGE_FOLDER.mkdir(
-    parents=True,
-    exist_ok=True
-)
-
 VIDEO_FOLDER = Path("/tmp/alpha_generated")
 
-VIDEO_FOLDER.mkdir(
-    parents=True,
-    exist_ok=True
-)
+IMAGE_FOLDER.mkdir(parents=True, exist_ok=True)
+VIDEO_FOLDER.mkdir(parents=True, exist_ok=True)
 
 Path(DATABASE_PATH).parent.mkdir(
     parents=True,
     exist_ok=True
 )
 
-
-# ============================================================
-# GEMINI CLIENT
-# ============================================================
-
-gemini_client = (
-    genai.Client(api_key=GEMINI_API_KEY)
-    if GEMINI_API_KEY
-    else None
-)
-
-
-# ============================================================
-# DATABASE
-# ============================================================
 
 def get_db():
 
@@ -207,6 +178,16 @@ def initialize_database():
             )
         """)
 
+        db.execute("""
+            CREATE INDEX IF NOT EXISTS idx_messages_conversation
+            ON messages(conversation_id)
+        """)
+
+        db.execute("""
+            CREATE INDEX IF NOT EXISTS idx_conversations_owner
+            ON conversations(owner)
+        """)
+
 
 initialize_database()
 
@@ -226,11 +207,7 @@ def create_conversation(owner):
             INSERT INTO conversations (id, owner, title)
             VALUES (?, ?, ?)
             """,
-            (
-                conversation_id,
-                owner,
-                "New conversation"
-            )
+            (conversation_id, owner, "New conversation")
         )
 
     return conversation_id
@@ -266,11 +243,7 @@ def save_message(conversation_id, role, content):
             (conversation_id, role, content)
             VALUES (?, ?, ?)
             """,
-            (
-                conversation_id,
-                role,
-                content
-            )
+            (conversation_id, role, content)
         )
 
 
@@ -307,10 +280,7 @@ def rename_conversation(conversation_id, title):
             SET title = ?
             WHERE id = ?
             """,
-            (
-                title[:80],
-                conversation_id
-            )
+            (title[:80], conversation_id)
         )
 
 
@@ -341,7 +311,7 @@ ALLOWED_OPERATORS = {
     ast.Pow: lambda a, b: a ** b,
     ast.Mod: lambda a, b: a % b,
     ast.USub: lambda a: -a,
-    ast.UAdd: lambda a: +a,
+    ast.UAdd: lambda a: +a
 }
 
 
@@ -349,10 +319,7 @@ def calculate_expression(expression):
 
     try:
 
-        tree = ast.parse(
-            expression,
-            mode="eval"
-        )
+        tree = ast.parse(expression, mode="eval")
 
         def evaluate(node):
 
@@ -361,7 +328,10 @@ def calculate_expression(expression):
 
             if isinstance(node, ast.Constant):
 
-                if isinstance(node.value, (int, float)):
+                if (
+                    isinstance(node.value, (int, float))
+                    and not isinstance(node.value, bool)
+                ):
                     return node.value
 
                 raise ValueError("Invalid number")
@@ -376,8 +346,10 @@ def calculate_expression(expression):
                 left = evaluate(node.left)
                 right = evaluate(node.right)
 
-                if operator_type == ast.Pow and abs(right) > 100:
-                    raise ValueError("Exponent too large")
+                if operator_type == ast.Pow:
+
+                    if abs(right) > 100 or abs(left) > 100000:
+                        raise ValueError("Exponent too large")
 
                 result = ALLOWED_OPERATORS[operator_type](
                     left,
@@ -386,6 +358,9 @@ def calculate_expression(expression):
 
                 if isinstance(result, complex):
                     raise ValueError("Complex result")
+
+                if abs(result) > 1e100:
+                    raise ValueError("Result too large")
 
                 return result
 
@@ -414,7 +389,7 @@ def calculate_expression(expression):
 
 
 # ============================================================
-# ADAPTIVE RESPONSE TOKEN MANAGEMENT
+# RESPONSE TOKEN MANAGEMENT
 # ============================================================
 
 SHORT_REQUEST_WORDS = [
@@ -423,7 +398,6 @@ SHORT_REQUEST_WORDS = [
     "in one line",
     "one sentence",
     "quick answer",
-    "summarize briefly",
     "keep it short",
     "very short"
 ]
@@ -436,7 +410,6 @@ LONG_REQUEST_WORDS = [
     "derive",
     "proof",
     "in detail",
-    "compare in detail",
     "analyze",
     "analyse",
     "research",
@@ -446,10 +419,8 @@ LONG_REQUEST_WORDS = [
     "complete guide",
     "in depth",
     "full explanation",
-    "long explanation",
     "technical analysis",
     "everything about",
-    "explain everything",
     "full code",
     "write full code",
     "complete code",
@@ -463,7 +434,7 @@ def get_token_limit(message):
 
     text = (message or "").lower().strip()
 
-    greetings = [
+    if text in [
         "hi",
         "hello",
         "hey",
@@ -471,21 +442,13 @@ def get_token_limit(message):
         "thank you",
         "good morning",
         "good night"
-    ]
-
-    if text in greetings:
+    ]:
         return MIN_OUTPUT_TOKENS
 
-    if any(
-        word in text
-        for word in SHORT_REQUEST_WORDS
-    ):
+    if any(word in text for word in SHORT_REQUEST_WORDS):
         return MIN_OUTPUT_TOKENS
 
-    if any(
-        word in text
-        for word in LONG_REQUEST_WORDS
-    ):
+    if any(word in text for word in LONG_REQUEST_WORDS):
         return MAX_OUTPUT_TOKENS
 
     if len(text.split()) > 45:
@@ -494,50 +457,14 @@ def get_token_limit(message):
     return NORMAL_OUTPUT_TOKENS
 
 
-# ============================================================
-# COMPLEX QUESTION DETECTION
-# ============================================================
-
-COMPLEX_QUESTION_WORDS = LONG_REQUEST_WORDS
-
-
 def is_complex_question(message):
 
     text = (message or "").lower()
 
     return (
-        any(
-            word in text
-            for word in COMPLEX_QUESTION_WORDS
-        )
+        any(word in text for word in LONG_REQUEST_WORDS)
         or len(text.split()) > 45
     )
-
-
-# ============================================================
-# VISUAL INTENT
-# ============================================================
-
-NON_VISUAL_INTENT = re.compile(
-    r"^\s*(hi|hello|hey|thanks|thank you|"
-    r"good morning|good night)\s*[!.?]*$",
-    re.IGNORECASE
-)
-
-SEARCH_IMAGE_INTENT = re.compile(
-    r"\b(find|search|show|display|get|"
-    r"show me|give me)\b.{0,70}"
-    r"\b(images?|photos?|pictures?)\b|"
-    r"\b(images?|photos?|pictures?)\b.{0,70}"
-    r"\b(of|for|about)\b",
-    re.IGNORECASE
-)
-
-EXPLICIT_AI_IMAGE_INTENT = re.compile(
-    r"\b(generate|create|draw|make)\b.{0,60}"
-    r"\b(image|picture|illustration|artwork)\b",
-    re.IGNORECASE
-)
 
 
 # ============================================================
@@ -545,59 +472,40 @@ EXPLICIT_AI_IMAGE_INTENT = re.compile(
 # ============================================================
 
 MATH_EXCLUSION = re.compile(
-    r"\b("
-    r"mathematics|maths|math|algebra|calculus|"
+    r"\b(math|maths|mathematics|algebra|calculus|"
     r"trigonometry|geometry|statistics|probability|"
     r"differentiation|integration|quadratic equation|"
-    r"linear equation|arithmetic|permutation|combination"
-    r")\b",
-    re.IGNORECASE
+    r"linear equation|arithmetic)\b",
+    re.I
 )
 
 PHYSICS_EXCLUSION = re.compile(
-    r"\b("
-    r"physics|thermodynamics|electromagnetism|"
-    r"electrostatics|kinematics|dynamics|"
-    r"rotational motion|projectile motion|"
-    r"newton laws|newton's laws|"
-    r"laws of motion|fluid mechanics|"
-    r"gravitation|work energy power|"
-    r"current electricity|magnetic field|"
-    r"wave optics|ray optics|"
-    r"simple harmonic motion|"
-    r"semiconductors|mechanics"
-    r")\b",
-    re.IGNORECASE
+    r"\b(physics|thermodynamics|electromagnetism|"
+    r"electrostatics|kinematics|dynamics|rotational motion|"
+    r"projectile motion|newton laws|laws of motion|"
+    r"fluid mechanics|gravitation|work energy power|"
+    r"current electricity|magnetic field|wave optics|"
+    r"ray optics|simple harmonic motion|mechanics)\b",
+    re.I
 )
 
 CHEMISTRY_EXCLUSION = re.compile(
-    r"\b("
-    r"chemistry|thermochemistry|"
-    r"chemical equilibrium|chemical bonding|"
-    r"organic chemistry|inorganic chemistry|"
-    r"physical chemistry|chemical kinetics|"
-    r"electrochemistry|redox reaction|"
-    r"periodic properties|"
-    r"molecular orbital theory|"
-    r"chemical reaction|chemical reactions|"
-    r"hydrocarbon|hydrocarbons|"
-    r"iupac nomenclature|"
-    r"isomerism|buffer solution|"
-    r"equilibrium constant|"
-    r"enthalpy|enthalpy change"
-    r")\b",
-    re.IGNORECASE
+    r"\b(chemistry|thermochemistry|chemical equilibrium|"
+    r"chemical bonding|organic chemistry|inorganic chemistry|"
+    r"physical chemistry|chemical kinetics|electrochemistry|"
+    r"redox reaction|periodic properties|hydrocarbon|"
+    r"iupac nomenclature|isomerism|buffer solution|"
+    r"equilibrium constant|enthalpy)\b",
+    re.I
 )
 
 
 def is_excluded_study_question(message):
 
-    text = (message or "").strip()
-
     return bool(
-        MATH_EXCLUSION.search(text)
-        or PHYSICS_EXCLUSION.search(text)
-        or CHEMISTRY_EXCLUSION.search(text)
+        MATH_EXCLUSION.search(message or "")
+        or PHYSICS_EXCLUSION.search(message or "")
+        or CHEMISTRY_EXCLUSION.search(message or "")
     )
 
 
@@ -607,239 +515,104 @@ def is_excluded_study_question(message):
 
 VISUAL_TOPICS = {
 
-    # SPACE
+    "jupiter": ("photo", "Jupiter planet"),
+    "saturn": ("photo", "Saturn planet"),
+    "mars": ("photo", "Mars planet"),
+    "earth": ("photo", "Earth planet"),
+    "moon": ("photo", "Moon surface"),
+    "sun": ("photo", "Sun astronomy"),
 
-    "jupiter": ("photo", "Jupiter planet NASA photograph"),
-    "saturn": ("photo", "Saturn planet NASA photograph"),
-    "mars": ("photo", "Mars planet NASA photograph"),
-    "earth": ("photo", "Earth planet NASA photograph"),
-    "moon": ("photo", "Moon surface NASA photograph"),
-    "sun": ("photo", "Sun NASA photograph"),
+    "solar system": ("diagram", "Solar system planets diagram"),
+    "black hole": ("photo", "Black hole astronomy"),
+    "galaxy": ("photo", "Galaxy astronomy"),
+    "nebula": ("photo", "Nebula astronomy"),
+    "milky way": ("photo", "Milky Way galaxy"),
 
-    "solar system": (
-        "diagram",
-        "Solar system educational labelled diagram"
-    ),
+    "heart": ("diagram", "Human heart anatomy"),
+    "human heart": ("diagram", "Human heart anatomy"),
+    "brain": ("diagram", "Human brain anatomy"),
+    "human brain": ("diagram", "Human brain anatomy"),
+    "lungs": ("diagram", "Human lungs anatomy"),
+    "human lungs": ("diagram", "Human lungs anatomy"),
 
-    "black hole": (
-        "photo",
-        "Black hole scientific astronomy illustration"
-    ),
+    "photosynthesis": ("diagram", "Photosynthesis process"),
+    "water cycle": ("diagram", "Water cycle"),
+    "circulatory system": ("diagram", "Human circulatory system"),
+    "respiratory system": ("diagram", "Human respiratory system"),
+    "digestive system": ("diagram", "Human digestive system"),
+    "nervous system": ("diagram", "Human nervous system"),
 
-    "galaxy": ("photo", "Galaxy astronomy photograph"),
-    "nebula": ("photo", "Nebula space photograph"),
-    "milky way": ("photo", "Milky Way galaxy photograph"),
+    "human cell": ("diagram", "Animal cell structure"),
+    "animal cell": ("diagram", "Animal cell structure"),
+    "plant cell": ("diagram", "Plant cell structure"),
+    "dna": ("diagram", "DNA double helix"),
+    "neuron": ("diagram", "Neuron structure"),
+    "mitochondria": ("diagram", "Mitochondria structure"),
+    "chloroplast": ("diagram", "Chloroplast structure"),
 
-    # BIOLOGY
+    "animal": ("photo", "Wild animals"),
+    "animals": ("photo", "Wild animals"),
+    "wildlife": ("photo", "Wildlife photography"),
+    "bird": ("photo", "Bird wildlife"),
+    "birds": ("photo", "Bird wildlife"),
+    "tiger": ("photo", "Tiger wildlife"),
+    "lion": ("photo", "Lion wildlife"),
+    "elephant": ("photo", "Elephant wildlife"),
+    "whale": ("photo", "Whale ocean"),
+    "shark": ("photo", "Shark underwater"),
+    "dog": ("photo", "Dog animal"),
+    "cat": ("photo", "Cat animal"),
 
-    "human heart": (
-        "diagram",
-        "Human heart anatomy labelled educational diagram"
-    ),
+    "plant": ("photo", "Plants botanical"),
+    "plants": ("photo", "Plants botanical"),
+    "flower": ("photo", "Flowers botanical"),
+    "flowers": ("photo", "Flowers botanical"),
 
-    "heart": (
-        "diagram",
-        "Human heart anatomy labelled educational diagram"
-    ),
+    "dinosaur": ("photo", "Dinosaur scientific reconstruction"),
+    "fossil": ("photo", "Fossil"),
+    "ocean": ("photo", "Ocean underwater"),
+    "ecosystem": ("photo", "Natural ecosystem"),
+    "forest": ("photo", "Forest nature"),
+    "desert": ("photo", "Desert landscape"),
+    "mountain": ("photo", "Mountain landscape"),
+    "waterfall": ("photo", "Waterfall"),
+    "volcano": ("photo", "Volcano"),
 
-    "human brain": (
-        "diagram",
-        "Human brain anatomy labelled diagram"
-    ),
+    "artificial intelligence": ("photo", "Artificial intelligence"),
+    "robot": ("photo", "Robot technology"),
+    "computer": ("photo", "Computer technology"),
+    "smartphone": ("photo", "Smartphone"),
+    "internet": ("photo", "Internet network"),
+    "satellite": ("photo", "Satellite in space"),
+    "rocket": ("photo", "Rocket launch"),
 
-    "brain": (
-        "diagram",
-        "Human brain anatomy labelled diagram"
-    ),
+    "lamborghini": ("photo", "Lamborghini car"),
+    "bugatti": ("photo", "Bugatti car"),
+    "rolls royce": ("photo", "Rolls Royce car"),
+    "ferrari": ("photo", "Ferrari car"),
+    "bmw": ("photo", "BMW car"),
+    "airplane": ("photo", "Airplane"),
+    "helicopter": ("photo", "Helicopter"),
+    "ship": ("photo", "Ship"),
 
-    "human lungs": (
-        "diagram",
-        "Human lungs anatomy labelled diagram"
-    ),
+    "india": ("photo", "India landmarks"),
+    "norway": ("photo", "Norway fjords"),
+    "paris": ("photo", "Paris Eiffel Tower"),
+    "london": ("photo", "London landmarks"),
+    "new york": ("photo", "New York skyline"),
 
-    "lungs": (
-        "diagram",
-        "Human lungs anatomy labelled diagram"
-    ),
-
-    "photosynthesis": (
-        "diagram",
-        "Photosynthesis educational process diagram"
-    ),
-
-    "water cycle": (
-        "diagram",
-        "Water cycle labelled educational diagram"
-    ),
-
-    "circulatory system": (
-        "diagram",
-        "Human circulatory system labelled diagram"
-    ),
-
-    "respiratory system": (
-        "diagram",
-        "Human respiratory system labelled diagram"
-    ),
-
-    "digestive system": (
-        "diagram",
-        "Human digestive system labelled diagram"
-    ),
-
-    "nervous system": (
-        "diagram",
-        "Human nervous system labelled diagram"
-    ),
-
-    "human cell": (
-        "diagram",
-        "Animal cell labelled educational diagram"
-    ),
-
-    "animal cell": (
-        "diagram",
-        "Animal cell labelled educational diagram"
-    ),
-
-    "plant cell": (
-        "diagram",
-        "Plant cell labelled educational diagram"
-    ),
-
-    "dna": (
-        "diagram",
-        "DNA double helix labelled scientific diagram"
-    ),
-
-    "neuron": (
-        "diagram",
-        "Neuron structure labelled diagram"
-    ),
-
-    "mitochondria": (
-        "diagram",
-        "Mitochondria labelled biology diagram"
-    ),
-
-    "chloroplast": (
-        "diagram",
-        "Chloroplast labelled biology diagram"
-    ),
-
-    "animal": ("photo", "Animals wildlife mammals birds reptiles nature"),
-    "animals": ("photo", "Animals wildlife mammals birds reptiles nature"),
-    "wildlife": ("photo", "Wildlife animals nature photography"),
-    "bird": ("photo", "Bird wildlife photography"),
-    "birds": ("photo", "Bird wildlife photography"),
-    "tiger": ("photo", "Tiger wildlife photograph"),
-    "lion": ("photo", "Lion wildlife photograph"),
-    "elephant": ("photo", "Elephant wildlife photograph"),
-    "whale": ("photo", "Whale ocean wildlife photograph"),
-    "shark": ("photo", "Shark underwater wildlife photograph"),
-    "dog": ("photo", "Dog animal photograph"),
-    "cat": ("photo", "Cat animal photograph"),
-
-    # These queries are intentionally broad.
-    # The multi-query search function expands them.
-
-    "plant": ("photo", "plant"),
-    "plants": ("photo", "plants"),
-
-    "flower": ("photo", "Flower botanical photograph"),
-    "flowers": ("photo", "Flowers botanical photography"),
-
-    # NATURE
-
-    "dinosaur": (
-        "photo",
-        "Dinosaur scientific reconstruction illustration"
-    ),
-
-    "fossil": ("photo", "Fossil photograph"),
-    "ocean": ("photo", "Ocean underwater photograph"),
-    "ecosystem": ("photo", "Natural ecosystem wildlife photograph"),
-    "forest": ("photo", "Forest nature photography"),
-    "desert": ("photo", "Desert landscape photograph"),
-    "mountain": ("photo", "Mountain landscape photography"),
-    "waterfall": ("photo", "Waterfall nature photography"),
-    "volcano": ("photo", "Volcano eruption photograph"),
-
-    # TECHNOLOGY
-
-    "artificial intelligence": (
-        "photo",
-        "Artificial intelligence technology illustration"
-    ),
-
-    "robot": ("photo", "Humanoid robot photograph"),
-    "computer": ("photo", "Computer technology photograph"),
-    "smartphone": ("photo", "Smartphone technology photograph"),
-    "internet": ("photo", "Internet technology network illustration"),
-    "satellite": ("photo", "Satellite in space photograph"),
-    "rocket": ("photo", "Rocket launch photograph"),
-
-    # VEHICLES
-
-    "lamborghini": ("photo", "Lamborghini sports car photograph"),
-    "bugatti": ("photo", "Bugatti sports car photograph"),
-    "rolls royce": ("photo", "Rolls Royce luxury car photograph"),
-    "ferrari": ("photo", "Ferrari sports car photograph"),
-    "bmw": ("photo", "BMW car photograph"),
-    "airplane": ("photo", "Airplane aviation photograph"),
-    "helicopter": ("photo", "Helicopter aviation photograph"),
-    "ship": ("photo", "Ship ocean photograph"),
-
-    # PLACES
-
-    "india": ("photo", "India landmarks landscape photography"),
-    "norway": ("photo", "Norway landscape fjords photography"),
-    "paris": ("photo", "Paris Eiffel Tower city photograph"),
-    "london": ("photo", "London city landmark photograph"),
-    "new york": ("photo", "New York City skyline photograph"),
-    "earthquake": ("photo", "Earthquake geological photography"),
-
-    # HISTORY
-
-    "world war ii": (
-        "photo",
-        "World War II historical archive photographs"
-    ),
-
-    "world war 2": (
-        "photo",
-        "World War II historical archive photographs"
-    ),
-
-    "world war i": (
-        "photo",
-        "World War I historical archive photographs"
-    ),
-
-    "ancient egypt": (
-        "photo",
-        "Ancient Egypt pyramids historical photography"
-    ),
-
-    "roman empire": (
-        "photo",
-        "Roman Empire historical architecture photographs"
-    ),
-
-    "leonardo da vinci": (
-        "photo",
-        "Leonardo da Vinci historical portrait"
-    ),
-
-    "albert einstein": (
-        "photo",
-        "Albert Einstein historical portrait"
-    )
+    "world war ii": ("photo", "World War II historical photographs"),
+    "world war 2": ("photo", "World War II historical photographs"),
+    "world war i": ("photo", "World War I historical photographs"),
+    "ancient egypt": ("photo", "Ancient Egypt pyramids"),
+    "roman empire": ("photo", "Roman Empire architecture"),
+    "leonardo da vinci": ("photo", "Leonardo da Vinci portrait"),
+    "albert einstein": ("photo", "Albert Einstein portrait")
 }
 
 
 # ============================================================
-# TEXT NORMALIZATION
+# TEXT NORMALIZATION AND TOPIC DETECTION
 # ============================================================
 
 def normalize_text(text):
@@ -852,122 +625,95 @@ def normalize_text(text):
         text
     )
 
-    return re.sub(
-        r"\s+",
-        " ",
-        text
-    ).strip()
+    return re.sub(r"\s+", " ", text).strip()
 
-
-# ============================================================
-# TOPIC DETECTION
-# ============================================================
 
 def detect_visual_topic(message):
 
     text = normalize_text(message)
 
-    topics = sorted(
-        VISUAL_TOPICS.keys(),
+    for topic in sorted(
+        VISUAL_TOPICS,
         key=len,
         reverse=True
-    )
-
-    for topic in topics:
+    ):
 
         if re.search(
             r"\b" + re.escape(topic) + r"\b",
             text
         ):
-
             return topic, VISUAL_TOPICS[topic]
 
     return None, None
 
-
-# ============================================================
-# IMAGE SEARCH QUERY
-# ============================================================
 
 def image_search_query(message):
 
     query = (message or "").strip()
 
     query = re.sub(
-        r"^(please\s+)?(tell me about|"
-        r"what is|what are|who is|who was|"
-        r"where is|where was|"
-        r"explain|describe|show me|"
-        r"find|search for|search|"
-        r"give me information about)\s+",
+        r"^(please\s+)?(tell me about|what is|what are|"
+        r"who is|who was|where is|explain|describe|"
+        r"show me|find|search for|search|give me information about)\s+",
         "",
         query,
-        flags=re.IGNORECASE
+        flags=re.I
     )
 
-    query = re.sub(
-        r"[?.!,]+$",
-        "",
-        query
-    ).strip()
-
-    return query[:160] or (message or "")[:160]
+    return query.strip(" ?.!,")[:160] or message[:160]
 
 
 # ============================================================
-# SMART VISUAL CLASSIFICATION
+# VISUAL CLASSIFICATION
 # ============================================================
+
+SEARCH_IMAGE_INTENT = re.compile(
+    r"\b(find|search|show|display|get|give me)\b.{0,70}"
+    r"\b(images?|photos?|pictures?)\b|"
+    r"\b(images?|photos?|pictures?)\b.{0,70}"
+    r"\b(of|for|about)\b",
+    re.I
+)
+
+EXPLICIT_AI_IMAGE_INTENT = re.compile(
+    r"\b(generate|create|draw|make)\b.{0,60}"
+    r"\b(image|picture|illustration|artwork)\b",
+    re.I
+)
+
 
 def classify_visual_request(message):
 
     text = (message or "").strip()
 
     if not text:
+        return {"type": "none", "query": ""}
 
-        return {
-            "type": "none",
-            "query": ""
-        }
-
-    if NON_VISUAL_INTENT.match(text):
-
-        return {
-            "type": "none",
-            "query": ""
-        }
+    if re.fullmatch(
+        r"(hi|hello|hey|thanks|thank you|good morning|good night)[!. ]*",
+        text,
+        re.I
+    ):
+        return {"type": "none", "query": ""}
 
     if calculate_expression(text) is not None:
-
-        return {
-            "type": "none",
-            "query": ""
-        }
+        return {"type": "none", "query": ""}
 
     if is_excluded_study_question(text):
-
-        return {
-            "type": "none",
-            "query": ""
-        }
+        return {"type": "none", "query": ""}
 
     if EXPLICIT_AI_IMAGE_INTENT.search(text):
+        return {"type": "none", "query": ""}
 
-        return {
-            "type": "none",
-            "query": ""
-        }
+    topic, details = detect_visual_topic(text)
 
     if SEARCH_IMAGE_INTENT.search(text):
-
-        topic, details = detect_visual_topic(text)
 
         return {
             "type": "photo",
             "query": image_search_query(text),
             "topic": topic or image_search_query(text)
         }
-
-    topic, details = detect_visual_topic(text)
 
     if topic and details:
 
@@ -979,542 +725,220 @@ def classify_visual_request(message):
             "topic": topic
         }
 
-    return {
-        "type": "photo",
-        "query": image_search_query(text),
-        "topic": image_search_query(text)
-    }
+    # Single-word questions such as Jupiter are supported.
+    # Ordinary longer questions do not automatically trigger
+    # unnecessary image searches.
+
+    if len(text.split()) <= 3:
+
+        return {
+            "type": "photo",
+            "query": image_search_query(text),
+            "topic": image_search_query(text)
+        }
+
+    return {"type": "none", "query": ""}
 
 
 def should_make_visuals(message):
 
-    return classify_visual_request(
-        message
-    )["type"] in ("photo", "diagram")
+    return classify_visual_request(message)["type"] in (
+        "photo",
+        "diagram"
+    )
 
 
 # ============================================================
-# NEW FEATURE 1:
-# SMART MULTI-QUERY SEARCH
+# IMAGE SEARCH QUERY EXPANSION
 # ============================================================
 
 BROAD_VISUAL_QUERIES = {
 
     "plant": [
         "plants botanical photography",
-        "trees and shrubs nature photography",
-        "herbs and grasses plants",
-        "ferns and mosses plants",
-        "flowering plants botanical photography",
-        "houseplants indoor plants",
-        "succulent plants cactus",
-        "aquatic plants underwater",
-        "tropical plants rainforest",
-        "medicinal plants botanical photography"
+        "trees and shrubs",
+        "herbs grasses ferns",
+        "flowering plants",
+        "aquatic plants"
     ],
 
     "plants": [
         "plants botanical photography",
-        "trees and shrubs nature photography",
-        "herbs and grasses plants",
-        "ferns and mosses plants",
-        "flowering plants botanical photography",
-        "houseplants indoor plants",
-        "succulent plants cactus",
-        "aquatic plants underwater",
-        "tropical plants rainforest",
-        "medicinal plants botanical photography"
+        "trees and shrubs",
+        "herbs grasses ferns",
+        "flowering plants",
+        "aquatic plants"
     ],
 
     "animal": [
-        "wild mammals wildlife photography",
-        "birds wildlife photography",
-        "reptiles wildlife photography",
-        "amphibians nature photography",
-        "marine animals underwater photography",
-        "insects macro photography",
-        "wildlife animals in nature"
+        "wild mammals",
+        "birds wildlife",
+        "reptiles amphibians",
+        "marine animals",
+        "insects wildlife"
     ],
 
     "animals": [
-        "wild mammals wildlife photography",
-        "birds wildlife photography",
-        "reptiles wildlife photography",
-        "amphibians nature photography",
-        "marine animals underwater photography",
-        "insects macro photography",
-        "wildlife animals in nature"
+        "wild mammals",
+        "birds wildlife",
+        "reptiles amphibians",
+        "marine animals",
+        "insects wildlife"
     ],
 
     "wildlife": [
-        "wild mammals wildlife photography",
-        "birds wildlife photography",
-        "reptiles wildlife photography",
-        "marine wildlife photography",
-        "insects wildlife photography",
-        "wildlife in natural habitats"
-    ],
-
-    "forest": [
-        "tropical rainforest photography",
-        "temperate forest photography",
-        "coniferous forest photography",
-        "boreal forest photography",
-        "woodland nature photography",
-        "forest canopy photography"
+        "wild mammals",
+        "birds wildlife",
+        "marine wildlife",
+        "insects wildlife"
     ],
 
     "ocean": [
         "ocean underwater photography",
         "coral reefs marine life",
         "deep sea animals",
-        "ocean waves coastline",
-        "underwater plants and animals",
-        "marine ecosystems"
-    ],
-
-    "bird": [
-        "wild birds photography",
-        "birds of prey photography",
-        "water birds photography",
-        "tropical birds photography",
-        "songbirds nature photography"
-    ],
-
-    "birds": [
-        "wild birds photography",
-        "birds of prey photography",
-        "water birds photography",
-        "tropical birds photography",
-        "songbirds nature photography"
+        "ocean waves coastline"
     ]
 }
 
 
-def build_multi_search_queries(query, topic=None, visual_type="photo"):
+DIAGRAM_SEARCH_VARIANTS = {
 
-    normalized_topic = normalize_text(
-        topic or query
-    )
+    "heart": [
+        "human heart labelled anatomy diagram",
+        "heart chambers educational illustration",
+        "heart aorta ventricles atria diagram"
+    ],
+
+    "human heart": [
+        "human heart labelled anatomy diagram",
+        "heart chambers educational illustration",
+        "heart aorta ventricles atria diagram"
+    ],
+
+    "brain": [
+        "human brain labelled anatomy diagram",
+        "brain cerebrum cerebellum brainstem diagram"
+    ],
+
+    "lungs": [
+        "human lungs labelled anatomy diagram",
+        "respiratory system bronchi alveoli diagram"
+    ],
+
+    "photosynthesis": [
+        "photosynthesis labelled educational diagram",
+        "photosynthesis light reaction calvin cycle",
+        "chloroplast photosynthesis diagram"
+    ],
+
+    "water cycle": [
+        "water cycle labelled educational diagram",
+        "evaporation condensation precipitation diagram"
+    ],
+
+    "solar system": [
+        "solar system labelled planets educational diagram",
+        "solar system planets orbit diagram"
+    ],
+
+    "plant cell": [
+        "plant cell labelled educational diagram",
+        "plant cell organelles structure"
+    ],
+
+    "animal cell": [
+        "animal cell labelled educational diagram",
+        "animal cell organelles structure"
+    ],
+
+    "dna": [
+        "DNA double helix labelled diagram",
+        "DNA structure base pairs diagram"
+    ]
+}
+
+
+def build_multi_search_queries(
+    query,
+    topic=None,
+    visual_type="photo"
+):
+
+    normalized_topic = normalize_text(topic or query)
 
     queries = []
 
-    # First: use predefined broad-category queries.
-
-    if normalized_topic in BROAD_VISUAL_QUERIES:
-
-        queries.extend(
-            BROAD_VISUAL_QUERIES[normalized_topic]
+    queries.extend(
+        BROAD_VISUAL_QUERIES.get(
+            normalized_topic,
+            []
         )
-
-    # Second: add the detected topic's normal query.
-
-    if query:
-
-        queries.append(query)
-
-    # Third: add a topic-focused query.
-
-    if normalized_topic:
-
-        queries.append(
-            normalized_topic + " photography"
-        )
-
-    # Fourth: add diagram-specific query variations.
+    )
 
     if visual_type == "diagram":
 
-        queries.extend([
-            normalized_topic + " labelled diagram",
-            normalized_topic + " labeled educational illustration",
-            normalized_topic + " scientific structure diagram"
-        ])
+        queries.extend(
+            DIAGRAM_SEARCH_VARIANTS.get(
+                normalized_topic,
+                [
+                    normalized_topic + " labelled diagram",
+                    normalized_topic + " educational illustration"
+                ]
+            )
+        )
 
-    # Remove duplicate queries.
+    queries.append(query)
 
     unique = []
     seen = set()
 
     for item in queries:
 
-        item = item.strip()
-
         key = normalize_text(item)
 
-        if not key or key in seen:
-            continue
+        if key and key not in seen:
 
-        seen.add(key)
-        unique.append(item)
+            seen.add(key)
+            unique.append(item)
 
-    return unique[:10]
+    # Limit requests for faster performance.
+    return unique[:5]
 
 
 # ============================================================
-# NEW FEATURE 2:
-# SEMANTIC IMAGE RELEVANCE
+# IMAGE RELEVANCE
 # ============================================================
 
 TOPIC_SYNONYMS = {
 
-    "plant": [
-        "plants",
-        "vegetation",
-        "flora",
-        "botanical",
-        "tree",
-        "trees",
-        "shrub",
-        "shrubs",
-        "herb",
-        "herbs",
-        "grass",
-        "grasses",
-        "fern",
-        "ferns",
-        "moss",
-        "mosses",
-        "succulent",
-        "cactus",
-        "flower",
-        "flowers",
-        "leaves",
-        "leaf"
-    ],
-
-    "plants": [
-        "plant",
-        "vegetation",
-        "flora",
-        "botanical",
-        "tree",
-        "trees",
-        "shrub",
-        "shrubs",
-        "herb",
-        "herbs",
-        "grass",
-        "grasses",
-        "fern",
-        "ferns",
-        "moss",
-        "succulent",
-        "cactus",
-        "flower",
-        "flowers"
-    ],
-
-    "animal": [
-        "animals",
-        "wildlife",
-        "fauna",
-        "mammal",
-        "mammals",
-        "bird",
-        "birds",
-        "reptile",
-        "reptiles",
-        "amphibian",
-        "fish",
-        "insect",
-        "insects",
-        "marine life"
-    ],
-
-    "animals": [
-        "animal",
-        "wildlife",
-        "fauna",
-        "mammals",
-        "birds",
-        "reptiles",
-        "amphibians",
-        "fish",
-        "insects",
-        "marine life"
-    ],
-
     "heart": [
-        "human heart",
-        "cardiac",
-        "cardiovascular",
-        "atria",
-        "ventricles",
-        "aorta",
-        "valves",
-        "blood circulation"
-    ],
-
-    "human heart": [
-        "heart",
-        "cardiac",
-        "cardiovascular",
-        "atria",
-        "ventricles",
-        "aorta",
-        "valves",
-        "blood circulation"
+        "cardiac", "cardiovascular", "atria",
+        "ventricles", "aorta", "valves"
     ],
 
     "brain": [
-        "human brain",
-        "cerebrum",
-        "cerebellum",
-        "brainstem",
-        "neuron",
-        "nervous system",
-        "anatomy"
+        "cerebrum", "cerebellum",
+        "brainstem", "neuron", "anatomy"
     ],
 
     "lungs": [
-        "human lungs",
-        "respiratory system",
-        "bronchi",
-        "bronchioles",
-        "alveoli",
-        "trachea",
-        "pulmonary"
-    ],
-
-    "photosynthesis": [
-        "chloroplast",
-        "chlorophyll",
-        "light reaction",
-        "calvin cycle",
-        "carbon dioxide",
-        "glucose",
-        "plant biology"
-    ],
-
-    "water cycle": [
-        "hydrological cycle",
-        "evaporation",
-        "condensation",
-        "precipitation",
-        "collection",
-        "water circulation"
-    ],
-
-    "dna": [
-        "double helix",
-        "deoxyribonucleic acid",
-        "nucleotide",
-        "genetics",
-        "chromosome",
-        "base pairs"
+        "bronchi", "bronchioles",
+        "alveoli", "trachea", "respiratory"
     ],
 
     "solar system": [
-        "planets",
-        "sun",
-        "mercury",
-        "venus",
-        "earth",
-        "mars",
-        "jupiter",
-        "saturn",
-        "uranus",
-        "neptune",
-        "astronomy"
+        "planets", "sun", "mercury", "venus",
+        "earth", "mars", "jupiter", "saturn",
+        "uranus", "neptune", "astronomy"
+    ],
+
+    "photosynthesis": [
+        "chloroplast", "chlorophyll",
+        "glucose", "calvin cycle"
     ]
 }
 
-
-def get_topic_terms(topic):
-
-    normalized = normalize_text(topic)
-
-    terms = {normalized}
-
-    terms.update(
-        normalized.split()
-    )
-
-    for key, synonyms in TOPIC_SYNONYMS.items():
-
-        if normalized == key:
-
-            terms.update(synonyms)
-
-    # Handle singular/plural variations.
-
-    if normalized.endswith("s") and len(normalized) > 3:
-
-        terms.add(normalized[:-1])
-
-    else:
-
-        terms.add(normalized + "s")
-
-    return {
-        normalize_text(term)
-        for term in terms
-        if normalize_text(term)
-    }
-
-
-def score_image_relevance(
-    item,
-    query,
-    visual_type,
-    topic=None
-):
-
-    topic = normalize_text(
-        topic or query
-    )
-
-    query_text = normalize_text(query)
-
-    item_text = get_item_text(item)
-
-    if not item_text:
-        return 0.0
-
-    item_words = set(
-        item_text.split()
-    )
-
-    topic_terms = get_topic_terms(topic)
-
-    score = 0.0
-
-    # Exact topic phrase.
-
-    if topic and topic in item_text:
-
-        score += 2.0
-
-    # Topic term coverage.
-
-    matched_terms = [
-        term
-        for term in topic_terms
-        if term in item_text
-    ]
-
-    if matched_terms:
-
-        score += min(
-            len(matched_terms) * 0.35,
-            2.0
-        )
-
-    # Core topic word coverage.
-
-    core_words = set(
-        topic.split()
-    )
-
-    core_matches = core_words.intersection(
-        item_words
-    )
-
-    if core_words:
-
-        score += (
-            len(core_matches)
-            / len(core_words)
-        ) * 1.5
-
-    # Query phrase relevance.
-
-    if query_text and query_text in item_text:
-
-        score += 0.5
-
-    # Title relevance gets extra weight.
-
-    title = normalize_text(
-        item.get("title", "")
-    )
-
-    if topic and topic in title:
-
-        score += 1.0
-
-    title_words = set(
-        title.split()
-    )
-
-    if core_words.intersection(title_words):
-
-        score += 0.5
-
-    # Metadata signals.
-
-    tags = item.get("tags", [])
-
-    tag_text = normalize_text(
-        " ".join(
-            tag.get("name", "")
-            if isinstance(tag, dict)
-            else str(tag)
-            for tag in tags
-        )
-    )
-
-    if topic and topic in tag_text:
-
-        score += 0.8
-
-    if any(
-        term in tag_text
-        for term in topic_terms
-    ):
-
-        score += 0.5
-
-    # Diagram-specific relevance.
-
-    if visual_type == "diagram":
-
-        diagram_terms = {
-            "diagram",
-            "labelled",
-            "labeled",
-            "anatomy",
-            "structure",
-            "educational",
-            "scientific",
-            "illustration",
-            "chart",
-            "schematic",
-            "biology",
-            "medical",
-            "anatomical",
-            "process",
-            "cross section",
-            "cross-section"
-        }
-
-        if item_words.intersection(diagram_terms):
-
-            score += 1.5
-
-        # Prefer labelled educational diagrams.
-
-        if (
-            "labelled" in item_text
-            or "labeled" in item_text
-        ):
-
-            score += 0.7
-
-        if (
-            "anatomy" in item_text
-            or "anatomical" in item_text
-        ):
-
-            score += 0.5
-
-    return score
-
-
-# ============================================================
-# OPENVERSE RESULT PROCESSING
-# ============================================================
 
 def get_item_text(item):
 
@@ -1531,15 +955,70 @@ def get_item_text(item):
         if isinstance(tag, dict):
             parts.append(tag.get("name", ""))
 
-        elif isinstance(tag, str):
-            parts.append(tag)
+        else:
+            parts.append(str(tag))
 
-    return normalize_text(
-        " ".join(parts)
-    )
+    return normalize_text(" ".join(parts))
 
 
-def search_openverse_once(query, page_size=20):
+def score_image_relevance(
+    item,
+    query,
+    visual_type,
+    topic=None
+):
+
+    topic = normalize_text(topic or query)
+
+    item_text = get_item_text(item)
+    title = normalize_text(item.get("title", ""))
+
+    if not item_text:
+        return 0
+
+    words = set(item_text.split())
+    topic_words = set(topic.split())
+
+    score = 0
+
+    if topic and topic in item_text:
+        score += 2
+
+    matches = topic_words.intersection(words)
+
+    score += len(matches) * 1.2
+
+    if topic and topic in title:
+        score += 1.5
+
+    for synonym in TOPIC_SYNONYMS.get(topic, []):
+
+        if synonym in item_text:
+            score += 0.5
+
+    if visual_type == "diagram":
+
+        diagram_terms = {
+            "diagram", "labelled", "labeled",
+            "anatomy", "structure", "educational",
+            "scientific", "illustration",
+            "schematic", "chart"
+        }
+
+        if words.intersection(diagram_terms):
+            score += 1.5
+
+    return score
+
+
+# ============================================================
+# OPENVERSE IMAGE SEARCH
+# ============================================================
+
+OPENVERSE_API = "https://api.openverse.org/v1/images/"
+
+
+def search_openverse_once(query, page_size=15):
 
     try:
 
@@ -1551,23 +1030,19 @@ def search_openverse_once(query, page_size=20):
                 "mature": "false"
             },
             headers={
-                "User-Agent": "AlphaAI/1.0"
+                "User-Agent": "AlphaAI/2.0"
             },
-            timeout=12
+            timeout=REQUEST_TIMEOUT
         )
 
         response.raise_for_status()
 
-        return response.json().get(
-            "results",
-            []
-        )
+        return response.json().get("results", [])
 
     except Exception as error:
 
         logger.warning(
-            "Openverse query failed (%s): %s",
-            query,
+            "Openverse search failed: %s",
             type(error).__name__
         )
 
@@ -1575,7 +1050,143 @@ def search_openverse_once(query, page_size=20):
 
 
 # ============================================================
-# MULTI-QUERY IMAGE SEARCH
+# WIKIMEDIA COMMONS SEARCH
+# ============================================================
+
+WIKIMEDIA_API = (
+    "https://commons.wikimedia.org/w/api.php"
+)
+
+
+def search_wikimedia_once(query, limit=15):
+
+    try:
+
+        response = requests.get(
+            WIKIMEDIA_API,
+            params={
+                "action": "query",
+                "generator": "search",
+                "gsrsearch": "filetype:bitmap " + query,
+                "gsrlimit": limit,
+                "gsrnamespace": 6,
+                "prop": "imageinfo",
+                "iiprop": "url|extmetadata",
+                "iiurlwidth": 1000,
+                "format": "json"
+            },
+            headers={
+                "User-Agent": "AlphaAI/2.0"
+            },
+            timeout=REQUEST_TIMEOUT
+        )
+
+        response.raise_for_status()
+
+        pages = response.json().get(
+            "query", {}
+        ).get("pages", {})
+
+        results = []
+
+        for page in pages.values():
+
+            info = (page.get("imageinfo") or [{}])[0]
+
+            image_url = (
+                info.get("thumburl")
+                or info.get("url")
+            )
+
+            if not image_url:
+                continue
+
+            metadata = info.get(
+                "extmetadata", {}
+            )
+
+            def metadata_value(key):
+
+                return (
+                    metadata.get(key, {}).get("value", "")
+                    if isinstance(metadata.get(key), dict)
+                    else ""
+                )
+
+            results.append({
+
+                "image_url": image_url,
+
+                "title": page.get(
+                    "title", "Wikimedia image"
+                ),
+
+                "description": metadata_value(
+                    "ImageDescription"
+                ),
+
+                "creator": metadata_value(
+                    "Artist"
+                ) or "Creator not listed",
+
+                "license": metadata_value(
+                    "LicenseShortName"
+                ) or "Check original licence",
+
+                "license_url": metadata_value(
+                    "LicenseUrl"
+                ),
+
+                "source_url": info.get(
+                    "descriptionurl", ""
+                ),
+
+                "tags": []
+            })
+
+        return results
+
+    except Exception as error:
+
+        logger.warning(
+            "Wikimedia search failed: %s",
+            type(error).__name__
+        )
+
+        return []
+
+
+# ============================================================
+# NORMALIZE OPENVERSE RESULTS
+# ============================================================
+
+def normalize_openverse_result(item):
+
+    return {
+
+        "image_url": (
+            item.get("thumbnail")
+            or item.get("url")
+        ),
+
+        "title": item.get("title") or "Untitled image",
+
+        "description": item.get("description") or "",
+
+        "creator": item.get("creator") or "Creator not listed",
+
+        "license": item.get("license") or "Licence not listed",
+
+        "license_url": item.get("license_url") or "",
+
+        "source_url": item.get("foreign_landing_url") or "",
+
+        "tags": item.get("tags", [])
+    }
+
+
+# ============================================================
+# FAST MULTI-SOURCE IMAGE SEARCH
 # ============================================================
 
 def search_images(
@@ -1585,331 +1196,117 @@ def search_images(
     topic=None
 ):
 
-    try:
+    topic = topic or query
 
-        limit = min(
-            max(int(limit), 1),
-            MAX_GALLERY_IMAGES
-        )
+    queries = build_multi_search_queries(
+        query,
+        topic,
+        visual_type
+    )
 
-        topic = topic or query
+    all_results = []
 
-        queries = build_multi_search_queries(
-            query,
-            topic,
-            visual_type
-        )
+    # Search sources concurrently.
 
-        all_results = []
+    with ThreadPoolExecutor(
+        max_workers=IMAGE_SEARCH_WORKERS
+    ) as executor:
 
-        # Search multiple queries.
+        futures = []
 
         for search_query in queries:
 
-            results = search_openverse_once(
-                search_query,
-                page_size=20
-            )
-
-            all_results.extend(results)
-
-        usable = []
-
-        seen_urls = set()
-
-        for item in all_results:
-
-            image_url = (
-                item.get("thumbnail")
-                or item.get("url")
-            )
-
-            if not image_url:
-                continue
-
-            parsed = urlparse(image_url)
-
-            if parsed.scheme != "https":
-                continue
-
-            if image_url in seen_urls:
-                continue
-
-            seen_urls.add(image_url)
-
-            score = score_image_relevance(
-                item,
-                query,
-                visual_type,
-                topic
-            )
-
-            # Do not use overly strict thresholds.
-            # Useful images may have sparse metadata.
-
-            minimum_score = (
-                0.25
-                if visual_type == "diagram"
-                else 0.10
-            )
-
-            if score < minimum_score:
-                continue
-
-            usable.append({
-                "image_url": image_url,
-                "title": item.get("title") or "Untitled image",
-                "description": item.get("description") or "",
-                "creator": item.get("creator") or "Creator not listed",
-                "license": item.get("license") or "Licence not listed",
-                "license_url": item.get("license_url") or "",
-                "source_url": item.get("foreign_landing_url") or "",
-                "score": score
-            })
-
-        usable.sort(
-            key=lambda item: item["score"],
-            reverse=True
-        )
-
-        return usable[:limit]
-
-    except Exception as error:
-
-        logger.exception(
-            "Openverse multi-query search failed: %s",
-            error
-        )
-
-        return []
-
-
-# ============================================================
-# NEW FEATURE 3:
-# IMPROVED EDUCATIONAL DIAGRAM SEARCH
-# ============================================================
-
-DIAGRAM_SEARCH_VARIANTS = {
-
-    "heart": [
-        "human heart labelled anatomy diagram",
-        "human heart chambers educational illustration",
-        "heart structure aorta ventricles atria diagram",
-        "human cardiovascular anatomy diagram"
-    ],
-
-    "human heart": [
-        "human heart labelled anatomy diagram",
-        "human heart chambers educational illustration",
-        "heart structure aorta ventricles atria diagram",
-        "human cardiovascular anatomy diagram"
-    ],
-
-    "brain": [
-        "human brain labelled anatomy diagram",
-        "brain cerebrum cerebellum brainstem diagram",
-        "human brain structure educational illustration"
-    ],
-
-    "human brain": [
-        "human brain labelled anatomy diagram",
-        "brain cerebrum cerebellum brainstem diagram",
-        "human brain structure educational illustration"
-    ],
-
-    "lungs": [
-        "human lungs labelled anatomy diagram",
-        "respiratory system lungs bronchi alveoli diagram",
-        "human lungs structure educational illustration"
-    ],
-
-    "human lungs": [
-        "human lungs labelled anatomy diagram",
-        "respiratory system lungs bronchi alveoli diagram",
-        "human lungs structure educational illustration"
-    ],
-
-    "photosynthesis": [
-        "photosynthesis labelled educational diagram",
-        "photosynthesis light reaction calvin cycle diagram",
-        "photosynthesis process in plants illustration",
-        "chloroplast photosynthesis scientific diagram"
-    ],
-
-    "water cycle": [
-        "water cycle labelled educational diagram",
-        "hydrological cycle evaporation condensation precipitation",
-        "water cycle science illustration"
-    ],
-
-    "circulatory system": [
-        "human circulatory system labelled diagram",
-        "blood circulation anatomy educational illustration",
-        "human cardiovascular system diagram"
-    ],
-
-    "respiratory system": [
-        "human respiratory system labelled diagram",
-        "lungs bronchi alveoli respiratory anatomy",
-        "respiration process educational illustration"
-    ],
-
-    "digestive system": [
-        "human digestive system labelled diagram",
-        "digestive tract anatomy educational illustration",
-        "stomach intestines liver pancreas diagram"
-    ],
-
-    "nervous system": [
-        "human nervous system labelled diagram",
-        "central peripheral nervous system illustration",
-        "brain spinal cord nerves anatomy diagram"
-    ],
-
-    "plant cell": [
-        "plant cell labelled educational diagram",
-        "plant cell organelles structure diagram",
-        "plant cell anatomy illustration"
-    ],
-
-    "animal cell": [
-        "animal cell labelled educational diagram",
-        "animal cell organelles structure diagram",
-        "animal cell anatomy illustration"
-    ],
-
-    "human cell": [
-        "animal cell labelled educational diagram",
-        "human cell organelles structure diagram",
-        "eukaryotic cell educational illustration"
-    ],
-
-    "dna": [
-        "DNA double helix labelled diagram",
-        "DNA structure base pairs educational illustration",
-        "DNA molecule scientific diagram"
-    ],
-
-    "neuron": [
-        "neuron labelled structure diagram",
-        "nerve cell anatomy educational illustration",
-        "neuron dendrites axon cell body diagram"
-    ],
-
-    "mitochondria": [
-        "mitochondria labelled biology diagram",
-        "mitochondrion structure educational illustration",
-        "mitochondria inner outer membrane diagram"
-    ],
-
-    "chloroplast": [
-        "chloroplast labelled biology diagram",
-        "chloroplast structure educational illustration",
-        "chloroplast thylakoid stroma diagram"
-    ],
-
-    "solar system": [
-        "solar system labelled planets educational diagram",
-        "solar system astronomy illustration",
-        "solar system planets orbit diagram"
-    ]
-}
-
-
-def search_educational_diagram(topic, query=None):
-
-    normalized_topic = normalize_text(
-        topic
-    )
-
-    # Use topic-specific variants when available.
-
-    queries = DIAGRAM_SEARCH_VARIANTS.get(
-        normalized_topic,
-        []
-    )
-
-    if not queries:
-
-        queries = [
-            normalized_topic + " labelled diagram",
-            normalized_topic + " labeled educational illustration",
-            normalized_topic + " anatomy structure diagram",
-            normalized_topic + " scientific educational chart"
-        ]
-
-    if query:
-
-        queries.append(query)
-
-    results_by_url = {}
-
-    for search_query in queries:
-
-        results = search_openverse_once(
-            search_query,
-            page_size=20
-        )
-
-        for item in results:
-
-            image_url = (
-                item.get("thumbnail")
-                or item.get("url")
-            )
-
-            if not image_url:
-                continue
-
-            parsed = urlparse(image_url)
-
-            if parsed.scheme != "https":
-                continue
-
-            score = score_image_relevance(
-                item,
-                search_query,
-                "diagram",
-                normalized_topic
-            )
-
-            # Preserve useful results with sparse metadata.
-
-            minimum_score = 0.15
-
-            if score < minimum_score:
-                continue
-
-            if image_url in results_by_url:
-
-                results_by_url[image_url]["score"] = max(
-                    results_by_url[image_url]["score"],
-                    score
+            futures.append(
+                executor.submit(
+                    search_openverse_once,
+                    search_query,
+                    15
                 )
+            )
 
+            futures.append(
+                executor.submit(
+                    search_wikimedia_once,
+                    search_query,
+                    12
+                )
+            )
+
+        for future in as_completed(futures):
+
+            try:
+
+                results = future.result()
+
+                for item in results:
+
+                    if "image_url" in item:
+
+                        all_results.append(item)
+
+                    else:
+
+                        all_results.append(
+                            normalize_openverse_result(item)
+                        )
+
+            except Exception:
                 continue
 
-            results_by_url[image_url] = {
-                "image_url": image_url,
-                "title": item.get("title") or "Educational diagram",
-                "description": item.get("description") or "",
-                "creator": item.get("creator") or "Creator not listed",
-                "license": item.get("license") or "Licence not listed",
-                "license_url": item.get("license_url") or "",
-                "source_url": item.get("foreign_landing_url") or "",
-                "score": score
-            }
+    usable = []
+    seen = set()
 
-    results = list(
-        results_by_url.values()
-    )
+    for item in all_results:
 
-    results.sort(
+        image_url = item.get("image_url", "")
+
+        if not image_url:
+            continue
+
+        parsed = urlparse(image_url)
+
+        if parsed.scheme != "https":
+            continue
+
+        if image_url in seen:
+            continue
+
+        seen.add(image_url)
+
+        score = score_image_relevance(
+            item,
+            query,
+            visual_type,
+            topic
+        )
+
+        minimum_score = (
+            0.1 if visual_type == "diagram" else 0
+        )
+
+        if score < minimum_score:
+            continue
+
+        item["score"] = score
+
+        usable.append(item)
+
+    usable.sort(
         key=lambda item: item["score"],
         reverse=True
     )
 
-    return results[:MAX_GALLERY_IMAGES]
+    return usable[:limit]
+
+
+def search_educational_diagram(topic, query=None):
+
+    return search_images(
+        query or topic,
+        limit=MAX_GALLERY_IMAGES,
+        visual_type="diagram",
+        topic=topic
+    )
 
 
 # ============================================================
@@ -1920,27 +1317,24 @@ def download_openverse_image(item):
 
     try:
 
-        parsed = urlparse(
-            item["image_url"]
-        )
+        image_url = item["image_url"]
 
-        if parsed.scheme != "https":
+        if urlparse(image_url).scheme != "https":
             return None
 
         response = requests.get(
-            item["image_url"],
+            image_url,
             headers={
-                "User-Agent": "AlphaAI/1.0"
+                "User-Agent": "AlphaAI/2.0"
             },
-            timeout=8,
+            timeout=20,
             stream=True
         )
 
         response.raise_for_status()
 
         content_type = response.headers.get(
-            "Content-Type",
-            ""
+            "Content-Type", ""
         ).lower()
 
         if not content_type.startswith("image/"):
@@ -1948,10 +1342,8 @@ def download_openverse_image(item):
 
         content = bytearray()
 
-        max_size = 12 * 1024 * 1024
-
         for chunk in response.iter_content(
-            chunk_size=64 * 1024
+            chunk_size=65536
         ):
 
             if not chunk:
@@ -1959,14 +1351,14 @@ def download_openverse_image(item):
 
             content.extend(chunk)
 
-            if len(content) > max_size:
+            if len(content) > 12 * 1024 * 1024:
                 return None
 
         if not content:
             return None
 
         path = IMAGE_FOLDER / (
-            f"openverse_{uuid.uuid4().hex}.jpg"
+            f"alpha_image_{uuid.uuid4().hex}.jpg"
         )
 
         with Image.open(
@@ -1977,9 +1369,7 @@ def download_openverse_image(item):
                 source
             ).convert("RGB")
 
-            image.thumbnail(
-                (1100, 800)
-            )
+            image.thumbnail((1100, 800))
 
             image.save(
                 path,
@@ -1993,16 +1383,12 @@ def download_openverse_image(item):
     except Exception as error:
 
         logger.info(
-            "Image unavailable: %s",
-            error
+            "Image download failed: %s",
+            type(error).__name__
         )
 
         return None
 
-
-# ============================================================
-# DOWNLOAD MULTIPLE IMAGES SIMULTANEOUSLY
-# ============================================================
 
 def download_multiple_images(results):
 
@@ -2027,116 +1413,139 @@ def download_multiple_images(results):
         if not path:
             continue
 
-        caption_parts = [
+        caption = " | ".join([
             item.get("title", "Image"),
             item.get("creator", "Creator not listed"),
             item.get("license", "Licence not listed")
-        ]
+        ])
 
-        caption = " | ".join(
-            part
-            for part in caption_parts
-            if part
-        )
+        if item.get("source_url"):
+            caption += "\nSource: " + item["source_url"]
 
-        source_url = item.get("source_url")
+        if item.get("license_url"):
+            caption += "\nLicence: " + item["license_url"]
 
-        if source_url:
-            caption += f"\nSource: {source_url}"
-
-        license_url = item.get("license_url")
-
-        if license_url:
-            caption += f"\nLicence: {license_url}"
-
-        downloaded.append(
-            (path, caption)
-        )
+        downloaded.append((path, caption))
 
     return downloaded
 
 
 # ============================================================
-# THREE-IMAGE COLLAGE
+# INLINE IMAGE ANSWER
 # ============================================================
 
-def merge_three_images(image_paths, output_path=None):
+def create_inline_image_markdown(results, maximum=2):
 
-    paths = [
-        path
-        for path in image_paths
-        if path and Path(path).exists()
-    ]
+    blocks = []
 
-    if len(paths) < 2:
-        return None
+    for item in results[:maximum]:
 
-    paths = paths[:3]
+        image_url = item.get("image_url")
 
-    canvas_width = 1200
-    canvas_height = 470
-
-    panel_width = canvas_width // len(paths)
-
-    canvas = Image.new(
-        "RGB",
-        (canvas_width, canvas_height),
-        "white"
-    )
-
-    draw = ImageDraw.Draw(canvas)
-
-    try:
-
-        font = ImageFont.truetype(
-            "DejaVuSans.ttf",
-            20
-        )
-
-    except Exception:
-
-        font = ImageFont.load_default()
-
-    for index, path in enumerate(paths):
-
-        try:
-
-            with Image.open(path) as source:
-
-                image = ImageOps.fit(
-                    source.convert("RGB"),
-                    (panel_width - 16, 390)
-                )
-
-            x = index * panel_width + 8
-
-            canvas.paste(
-                image,
-                (x, 8)
-            )
-
-            draw.text(
-                (x + 4, 410),
-                f"Image {index + 1}",
-                fill="black",
-                font=font
-            )
-
-        except Exception:
+        if not image_url:
             continue
 
-    output_path = output_path or (
-        IMAGE_FOLDER /
-        f"alpha_collage_{uuid.uuid4().hex}.jpg"
+        title = re.sub(
+            r"[\[\]\n\r]",
+            "",
+            item.get("title", "Related image")
+        )[:100]
+
+        source = item.get("source_url", "")
+        license_name = item.get("license", "")
+        creator = item.get("creator", "")
+
+        block = (
+            f"\n\n![{title}]({image_url})\n\n"
+            f"*{title} — {creator} — {license_name}*"
+        )
+
+        if source:
+            block += f" · [Original source]({source})"
+
+        blocks.append(block)
+
+    return "\n\n".join(blocks)
+
+
+def insert_inline_visuals(answer, results):
+
+    if not answer or not results:
+        return answer
+
+    inline = create_inline_image_markdown(
+        results,
+        maximum=2
     )
 
-    canvas.save(
-        output_path,
-        "JPEG",
-        quality=88
+    if not inline:
+        return answer
+
+    # Insert after the first paragraph, so the image
+    # appears within the answer rather than before it.
+
+    paragraphs = answer.split("\n\n", 1)
+
+    if len(paragraphs) == 2:
+
+        return (
+            paragraphs[0]
+            + inline
+            + "\n\n"
+            + paragraphs[1]
+        )
+
+    return answer + inline
+
+
+def build_inline_answer(message, answer):
+
+    classification = classify_visual_request(message)
+
+    visual_type = classification["type"]
+
+    if visual_type == "none":
+        return [], answer, "No additional visuals needed."
+
+    query = classification.get("query", "")
+    topic = classification.get("topic", query)
+
+    if visual_type == "diagram":
+
+        results = search_educational_diagram(
+            topic,
+            query
+        )
+
+        label = "educational diagrams"
+
+    else:
+
+        results = search_images(
+            query,
+            limit=MAX_GALLERY_IMAGES,
+            visual_type="photo",
+            topic=topic
+        )
+
+        label = "related images"
+
+    if not results:
+
+        return [], answer, "No matching images found."
+
+    gallery = download_multiple_images(results)
+
+    updated_answer = insert_inline_visuals(
+        answer,
+        results
     )
 
-    return str(output_path)
+    return (
+        gallery,
+        updated_answer,
+        f"Found {len(results)} {label}."
+    )
 
 
 # ============================================================
@@ -2159,7 +1568,9 @@ def generate_image(prompt):
     response = requests.post(
         endpoint,
         headers={
-            "Authorization": f"Bearer {CLOUDFLARE_API_TOKEN}",
+            "Authorization": (
+                f"Bearer {CLOUDFLARE_API_TOKEN}"
+            ),
             "Content-Type": "application/json"
         },
         json={
@@ -2171,8 +1582,7 @@ def generate_image(prompt):
     response.raise_for_status()
 
     content_type = response.headers.get(
-        "Content-Type",
-        ""
+        "Content-Type", ""
     ).lower()
 
     if "image" in content_type:
@@ -2184,157 +1594,167 @@ def generate_image(prompt):
         result = response.json()
 
         image_data = result.get(
-            "result",
-            {}
+            "result", {}
         ).get("image")
 
         if not image_data:
-
             raise RuntimeError(
                 "Cloudflare did not return an image."
             )
 
-        image_bytes = base64.b64decode(
-            image_data
-        )
+        image_bytes = base64.b64decode(image_data)
 
     output_path = IMAGE_FOLDER / (
         f"alpha_flux_{uuid.uuid4().hex}.png"
     )
 
-    output_path.write_bytes(
-        image_bytes
-    )
+    output_path.write_bytes(image_bytes)
 
     return str(output_path)
 
 
 # ============================================================
-# IMAGE ATTRIBUTION
+# MERGE UP TO THREE IMAGES
 # ============================================================
 
-def create_image_credit(item):
+def merge_three_images(
+    image_paths,
+    output_path=None
+):
 
-    title = item.get(
-        "title",
-        "Untitled image"
-    )
+    paths = [
+        path
+        for path in image_paths
+        if path and Path(path).exists()
+    ][:3]
 
-    creator = item.get(
-        "creator",
-        "Creator not listed"
-    )
+    if len(paths) < 2:
 
-    license_name = item.get(
-        "license",
-        "Licence not listed"
-    )
-
-    credit = (
-        f"*{title} · {creator} · {license_name}*"
-    )
-
-    source_url = item.get("source_url")
-    license_url = item.get("license_url")
-
-    if source_url:
-        credit += f" · [Source]({source_url})"
-
-    if license_url:
-        credit += f" · [Licence]({license_url})"
-
-    return credit
-
-
-# ============================================================
-# MULTIPLE IMAGE GALLERY
-# ============================================================
-
-def build_inline_answer(message, answer):
-
-    classification = classify_visual_request(
-        message
-    )
-
-    visual_type = classification["type"]
-
-    if visual_type == "none":
-
-        return (
-            [],
-            "No additional visuals needed."
+        raise ValueError(
+            "Upload at least two images to merge."
         )
 
-    query = classification.get(
-        "query",
-        ""
+    canvas_width = 1500
+    canvas_height = 520
+
+    panel_width = canvas_width // len(paths)
+
+    canvas = Image.new(
+        "RGB",
+        (canvas_width, canvas_height),
+        "white"
     )
 
-    topic = classification.get(
-        "topic",
-        query
+    draw = ImageDraw.Draw(canvas)
+
+    try:
+
+        font = ImageFont.truetype(
+            "DejaVuSans.ttf",
+            22
+        )
+
+    except Exception:
+
+        font = ImageFont.load_default()
+
+    for index, path in enumerate(paths):
+
+        try:
+
+            with Image.open(path) as source:
+
+                image = ImageOps.fit(
+                    source.convert("RGB"),
+                    (panel_width - 20, 430)
+                )
+
+            x = index * panel_width + 10
+
+            canvas.paste(image, (x, 10))
+
+            draw.text(
+                (x + 5, 460),
+                f"Image {index + 1}",
+                fill="black",
+                font=font
+            )
+
+        except Exception:
+            continue
+
+    output_path = output_path or (
+        IMAGE_FOLDER /
+        f"alpha_collage_{uuid.uuid4().hex}.jpg"
     )
 
-    if not query:
-
-        return (
-            [],
-            "No image-search query was available."
-        )
-
-    if visual_type == "diagram":
-
-        # Pass the normalized topic separately from
-        # the expanded query.
-
-        results = search_educational_diagram(
-            topic,
-            query
-        )
-
-        visual_label = "educational diagrams"
-
-    else:
-
-        results = search_images(
-            query,
-            limit=MAX_GALLERY_IMAGES,
-            visual_type="photo",
-            topic=topic
-        )
-
-        visual_label = "related images"
-
-    if not results:
-
-        return (
-            [],
-            "Text answer ready. No relevant images were found."
-        )
-
-    gallery_items = download_multiple_images(
-        results
+    canvas.save(
+        output_path,
+        "JPEG",
+        quality=90
     )
 
-    if not gallery_items:
+    return str(output_path)
 
-        return (
-            [],
-            "Text answer ready. Images could not be downloaded."
-        )
 
-    count = len(gallery_items)
+def merge_images_tab(image1, image2, image3):
 
-    return (
-        gallery_items,
-        f"Found {count} relevant {visual_label}."
-    )
+    paths = [
+        image1,
+        image2,
+        image3
+    ]
+
+    output = merge_three_images(paths)
+
+    return output, output
 
 
 # ============================================================
 # GEMINI CHAT ENGINE
-# HIGH TOKEN + EMOJI SUPPORT
 # ============================================================
+
+SYSTEM_INSTRUCTION = """
+You are Alpha AI, an advanced and helpful AI assistant.
+
+Your tagline is THINK BEYOND LIMITS.
+
+ANSWER QUALITY:
+- Give accurate and useful answers.
+- Explain concepts clearly.
+- Use headings when appropriate.
+- Include examples when useful.
+- Explain technical topics step by step.
+- Follow the requested answer length.
+- Avoid unnecessary repetition.
+- Keep simple questions reasonably concise.
+
+EDUCATION:
+- Explain scientific topics accurately.
+- Include important terminology.
+- Distinguish facts from theories.
+- Use equations when helpful.
+
+CODING:
+- Provide complete code when requested.
+- Do not pretend code has been tested or deployed.
+- Explain required configuration.
+
+EMOJIS:
+- Use Unicode emojis naturally.
+- Do not put emojis in every sentence.
+- Use relevant science, space and technology emojis.
+- Use country flag emojis where appropriate.
+- Do not replace technical information with emojis.
+
+IDENTITY:
+You are Alpha AI, not another AI assistant.
+
+VISUALS:
+The application may insert relevant real images after
+the text response. Do not claim to have generated them.
+"""
+
 
 def stream_chat_response(history, message):
 
@@ -2354,7 +1774,10 @@ def stream_chat_response(history, message):
 
     contents = []
 
-    for item in history[-6:]:
+    # Keep the most recent eight messages for speed
+    # while preserving conversational context.
+
+    for item in history[-8:]:
 
         role = item.get("role")
         content = item.get("content", "")
@@ -2393,126 +1816,6 @@ def stream_chat_response(history, message):
         )
     )
 
-    visual_request = should_make_visuals(message)
-
-    instruction = """
-You are Alpha AI, an advanced and helpful AI assistant.
-
-Your tagline is THINK BEYOND LIMITS.
-
-================================================
-ANSWER QUALITY
-================================================
-
-- Give detailed, informative and useful answers.
-- Do not unnecessarily shorten explanations.
-- Explain important concepts clearly.
-- Use headings and subheadings when appropriate.
-- Include examples when they improve understanding.
-- Explain technical topics step by step.
-- For educational questions, provide thorough explanations.
-- For science questions, explain the underlying principles.
-- For coding questions, provide complete code when requested.
-- Avoid repeating the same information.
-- Keep simple questions reasonably concise.
-- Follow the user's requested answer length.
-
-================================================
-RESPONSE LENGTH
-================================================
-
-- Normal questions: provide a useful, detailed answer.
-- Detailed questions: provide a comprehensive explanation.
-- Requests for long answers: use the available output-token budget.
-- Never deliberately give an incomplete answer just to be short.
-- Do not add unnecessary paragraphs just to make an answer longer.
-
-================================================
-UNIVERSAL EMOJI SUPPORT
-================================================
-
-Use Unicode emojis naturally in your answers.
-
-Examples:
-
-General:
-😀 😃 😎 🤔 💡 🎯
-
-Science:
-🔬 🧪 🧬 🧠 ⚛️
-
-Space:
-🚀 🌍 🌕 🪐 ☀️ 🌌
-
-Technology:
-💻 🤖 📱 ⚙️ 🔋
-
-Nature:
-🌳 🌱 🌊 🐅 🦋
-
-Education:
-📚 ✏️ 🎓 📝
-
-Business:
-💼 📈 📊 💰
-
-Flags:
-🇮🇳 🇳🇴 🇺🇸 🇬🇧 🇯🇵 🇦🇷 🇫🇷
-
-Rules:
-- Use relevant emojis naturally.
-- Do not put emojis in every sentence.
-- Use country flag emojis when discussing countries.
-- Use science emojis when discussing scientific topics.
-- Use suitable emojis in headings and lists when helpful.
-- Support the full range of standard Unicode emojis.
-- Do not replace important technical information with emojis.
-- Never invent an emoji or a country flag.
-
-================================================
-EDUCATION
-================================================
-
-- Explain scientific topics accurately.
-- Explain processes in logical order.
-- Include important terminology.
-- Distinguish scientific facts from theories.
-- Use equations and examples where useful.
-
-================================================
-CODING
-================================================
-
-- When complete code is requested, provide complete code.
-- Avoid leaving out important functions.
-- Explain important configuration requirements.
-- Do not pretend that code has been tested or deployed.
-
-================================================
-VISUALS
-================================================
-
-- The application may search for relevant images
-  after the text answer.
-- Do not claim that you personally generated or displayed an image.
-- Do not invent image links.
-
-================================================
-IDENTITY
-================================================
-
-You are Alpha AI, not another AI assistant.
-"""
-
-    if visual_request:
-
-        instruction += """
-This question may receive relevant photographs
-or educational diagrams after your answer.
-
-Write the explanation naturally.
-"""
-
     if is_complex_question(message):
 
         model_order = [
@@ -2544,29 +1847,31 @@ Write the explanation naturally.
 
         try:
 
+            config = types.GenerateContentConfig(
+                max_output_tokens=token_limit,
+                temperature=0.3,
+                system_instruction=SYSTEM_INSTRUCTION
+            )
+
             if model == GEMINI_FAST_MODEL:
 
-                config = types.GenerateContentConfig(
-                    max_output_tokens=token_limit,
-                    temperature=0.3,
-                    system_instruction=instruction,
-                    thinking_config=types.ThinkingConfig(
-                        thinking_level="LOW"
+                try:
+
+                    config = types.GenerateContentConfig(
+                        max_output_tokens=token_limit,
+                        temperature=0.3,
+                        system_instruction=SYSTEM_INSTRUCTION,
+                        thinking_config=types.ThinkingConfig(
+                            thinking_level="LOW"
+                        )
                     )
-                )
 
-            else:
-
-                config = types.GenerateContentConfig(
-                    max_output_tokens=token_limit,
-                    temperature=0.3,
-                    system_instruction=instruction
-                )
+                except Exception:
+                    pass
 
             logger.info(
-                "Trying Gemini model: %s | Token limit: %s",
-                model,
-                token_limit
+                "Gemini model: %s",
+                model
             )
 
             for chunk in gemini_client.models.generate_content_stream(
@@ -2588,12 +1893,6 @@ Write the explanation naturally.
                     yield "".join(pieces)
 
             if pieces:
-
-                logger.info(
-                    "Gemini response completed using %s",
-                    model
-                )
-
                 return
 
         except Exception as error:
@@ -2605,11 +1904,8 @@ Write the explanation naturally.
             )
 
             if pieces:
-
                 yield "".join(pieces)
                 return
-
-            continue
 
     yield (
         "Alpha AI could not generate a response. "
@@ -2630,7 +1926,9 @@ def magic_headers():
         )
 
     return {
-        "Authorization": f"Bearer {MAGIC_HOUR_API_KEY}",
+        "Authorization": (
+            f"Bearer {MAGIC_HOUR_API_KEY}"
+        ),
         "Content-Type": "application/json"
     }
 
@@ -2680,12 +1978,8 @@ def magic_upload_image(image_path):
     )
 
     if extension not in (
-        "jpg",
-        "jpeg",
-        "png",
-        "webp"
+        "jpg", "jpeg", "png", "webp"
     ):
-
         extension = "png"
 
     result = magic_request(
@@ -2701,13 +1995,9 @@ def magic_upload_image(image_path):
         }
     )
 
-    items = result.get(
-        "items",
-        []
-    )
+    items = result.get("items", [])
 
     if not items:
-
         raise RuntimeError(
             "Magic Hour did not return an upload URL."
         )
@@ -2778,7 +2068,6 @@ def create_magic_video(
     if mode == "Image to Video":
 
         if not image_path:
-
             raise RuntimeError(
                 "Upload an image for image-to-video generation."
             )
@@ -2807,7 +2096,6 @@ def create_magic_video(
     )
 
     if not project_id:
-
         raise RuntimeError(
             "Magic Hour did not return a project ID."
         )
@@ -2825,20 +2113,14 @@ def save_video_project(owner, project_id):
             (owner, project_id)
             VALUES (?, ?)
             """,
-            (
-                owner,
-                project_id
-            )
+            (owner, project_id)
         )
 
 
 def get_magic_video_status(project_id):
 
     if not project_id:
-
-        raise RuntimeError(
-            "Project ID is missing."
-        )
+        raise RuntimeError("Project ID is missing.")
 
     return magic_request(
         "GET",
@@ -2849,7 +2131,6 @@ def get_magic_video_status(project_id):
 def download_magic_video(video_url):
 
     if not video_url:
-
         raise RuntimeError(
             "Video download URL is missing."
         )
@@ -2879,7 +2160,6 @@ def download_magic_video(video_url):
         not output_path.exists()
         or output_path.stat().st_size == 0
     ):
-
         raise RuntimeError(
             "Downloaded video file is empty."
         )
@@ -2904,22 +2184,15 @@ def wait_for_magic_video(
         ).lower()
 
         logger.info(
-            "Magic Hour project status: %s",
+            "Magic Hour status: %s",
             status
         )
 
-        if status in (
-            "complete",
-            "completed"
-        ):
+        if status in ("complete", "completed"):
 
-            downloads = project.get(
-                "downloads",
-                []
-            )
+            downloads = project.get("downloads", [])
 
             if not downloads:
-
                 raise RuntimeError(
                     "Video completed but no download was returned."
                 )
@@ -3041,18 +2314,11 @@ def recover_video(project_id):
             project.get("status", "unknown")
         ).lower()
 
-        if status in (
-            "complete",
-            "completed"
-        ):
+        if status in ("complete", "completed"):
 
-            downloads = project.get(
-                "downloads",
-                []
-            )
+            downloads = project.get("downloads", [])
 
             if not downloads:
-
                 raise RuntimeError(
                     "Video is complete but no download is available."
                 )
@@ -3124,9 +2390,7 @@ def estimate_magic_video(
             }
         )
 
-        credits = result.get(
-            "estimated_credits"
-        )
+        credits = result.get("estimated_credits")
 
         if credits is not None:
 
@@ -3139,9 +2403,7 @@ def estimate_magic_video(
 
     except Exception as error:
 
-        return (
-            f"Could not estimate credits: {error}"
-        )
+        return f"Could not estimate credits: {error}"
 
 
 def check_magic_account():
@@ -3157,9 +2419,7 @@ def check_magic_account():
 
     except Exception as error:
 
-        return (
-            f"Could not check account: {error}"
-        )
+        return f"Could not check account: {error}"
 
 
 # ============================================================
@@ -3189,9 +2449,7 @@ def chat_function(
 
     if not conversation_id:
 
-        conversation_id = create_conversation(
-            owner
-        )
+        conversation_id = create_conversation(owner)
 
     previous_messages = load_messages(
         conversation_id
@@ -3247,10 +2505,39 @@ def chat_function(
 
         answer = "No response received."
 
-        history[-1] = {
-            "role": "assistant",
-            "content": answer
-        }
+    # Search for images after the text answer.
+    # Never start video generation from normal chat.
+
+    gallery_items = []
+    visual_status = "Answer ready."
+
+    if should_make_visuals(message):
+
+        try:
+
+            (
+                gallery_items,
+                answer,
+                visual_status
+            ) = build_inline_answer(
+                message,
+                answer
+            )
+
+        except Exception:
+
+            logger.exception(
+                "Visual search failed"
+            )
+
+            visual_status = (
+                "Text answer ready. Images unavailable."
+            )
+
+    history[-1] = {
+        "role": "assistant",
+        "content": answer
+    }
 
     save_message(
         conversation_id,
@@ -3258,49 +2545,13 @@ def chat_function(
         answer
     )
 
-    # Image search only happens after the text answer.
-    # Normal chat never starts video generation.
-
-    if should_make_visuals(message):
-
-        try:
-
-            gallery_items, visual_status = build_inline_answer(
-                message,
-                answer
-            )
-
-            yield (
-                history,
-                "",
-                conversation_id,
-                gallery_items,
-                visual_status
-            )
-
-        except Exception:
-
-            logger.exception(
-                "Image search failed"
-            )
-
-            yield (
-                history,
-                "",
-                conversation_id,
-                [],
-                "Text answer ready. Images unavailable."
-            )
-
-    else:
-
-        yield (
-            history,
-            "",
-            conversation_id,
-            [],
-            "Answer ready."
-        )
+    yield (
+        history,
+        "",
+        conversation_id,
+        gallery_items,
+        visual_status
+    )
 
 
 # ============================================================
@@ -3316,9 +2567,7 @@ def refresh_conversations(owner):
 
 def new_chat(owner):
 
-    conversation_id = create_conversation(
-        owner
-    )
+    conversation_id = create_conversation(owner)
 
     return (
         [],
@@ -3347,8 +2596,7 @@ def select_chat(conversation_id):
         load_messages(conversation_id),
         conversation_id,
         [],
-        "Previous text conversation restored. "
-        "Images are fetched again for new questions."
+        "Previous text conversation restored."
     )
 
 
@@ -3378,10 +2626,7 @@ def remove_chat(
 ):
 
     if conversation_id:
-
-        delete_conversation(
-            conversation_id
-        )
+        delete_conversation(conversation_id)
 
     return (
         [],
@@ -3397,7 +2642,6 @@ def remove_chat(
 
 # ============================================================
 # CUSTOM CSS
-# EMOJI FONT SUPPORT
 # ============================================================
 
 CUSTOM_CSS = """
@@ -3408,7 +2652,6 @@ CUSTOM_CSS = """
         "Noto Color Emoji",
         "Apple Color Emoji",
         "Segoe UI Emoji",
-        "Android Emoji",
         sans-serif;
 }
 
@@ -3673,9 +2916,7 @@ with gr.Blocks(
                         "Enter an image prompt first."
                     )
 
-                path = generate_image(
-                    prompt
-                )
+                path = generate_image(prompt)
 
                 return path, path
 
@@ -3689,18 +2930,133 @@ with gr.Blocks(
             )
 
         # ====================================================
+        # IMAGE SEARCH AND MERGE
+        # ====================================================
+
+        with gr.Tab("🖼️ Image Search & Merge"):
+
+            gr.Markdown(
+                """
+## 🖼️ Image Search and Image Merger
+
+Search for real images through Openverse and
+Wikimedia Commons.
+
+You can also combine up to three images.
+"""
+            )
+
+            manual_search = gr.Textbox(
+                label="Search images",
+                placeholder="Example: Jupiter, human heart, plants..."
+            )
+
+            manual_search_button = gr.Button(
+                "🔍 Search Images",
+                variant="primary"
+            )
+
+            manual_gallery = gr.Gallery(
+                label="Search Results",
+                columns=2,
+                height="auto",
+                allow_preview=True
+            )
+
+            manual_search_status = gr.Textbox(
+                label="Search Status",
+                interactive=False
+            )
+
+            def manual_image_search(query):
+
+                if not query or not query.strip():
+
+                    return [], "Enter a search topic."
+
+                results = search_images(
+                    query,
+                    limit=MAX_GALLERY_IMAGES,
+                    topic=query
+                )
+
+                gallery = download_multiple_images(
+                    results
+                )
+
+                return (
+                    gallery,
+                    f"Found {len(gallery)} downloadable images."
+                )
+
+            manual_search_button.click(
+                manual_image_search,
+                inputs=[manual_search],
+                outputs=[
+                    manual_gallery,
+                    manual_search_status
+                ]
+            )
+
+            gr.Markdown("### 🧩 Combine up to three images")
+
+            with gr.Row():
+
+                merge_image_1 = gr.Image(
+                    label="Image 1",
+                    type="filepath"
+                )
+
+                merge_image_2 = gr.Image(
+                    label="Image 2",
+                    type="filepath"
+                )
+
+                merge_image_3 = gr.Image(
+                    label="Image 3",
+                    type="filepath"
+                )
+
+            merge_button = gr.Button(
+                "🧩 Merge Images",
+                variant="primary"
+            )
+
+            merged_image = gr.Image(
+                label="Merged Image",
+                type="filepath"
+            )
+
+            merged_download = gr.File(
+                label="Download Merged Image"
+            )
+
+            merge_button.click(
+                merge_images_tab,
+                inputs=[
+                    merge_image_1,
+                    merge_image_2,
+                    merge_image_3
+                ],
+                outputs=[
+                    merged_image,
+                    merged_download
+                ]
+            )
+
+        # ====================================================
         # AI VIDEO GENERATOR
         # ====================================================
 
         with gr.Tab("🎬 AI Video Generator"):
 
             gr.Markdown(
-                "## 🎬 Magic Hour Video Generation"
-            )
+                """
+## 🎬 Magic Hour Video Generation
 
-            gr.Markdown(
-                "Generate videos here. Normal AI Chat questions "
-                "will not start video generation."
+Generate videos here. Normal AI Chat questions
+will not start video generation.
+"""
             )
 
             video_mode = gr.Radio(
@@ -3714,9 +3070,7 @@ with gr.Blocks(
 
             video_prompt = gr.Textbox(
                 label="Video Prompt",
-                placeholder=(
-                    "A realistic animation of Jupiter rotating in space..."
-                ),
+                placeholder="Describe your video...",
                 lines=4
             )
 
@@ -3826,10 +3180,13 @@ with gr.Blocks(
         with gr.Tab("♻️ Recover Video"):
 
             gr.Markdown(
-                "## ♻️ Recover an Existing Video\n\n"
-                "Enter the original Magic Hour Project ID. "
-                "This checks the existing project and does not "
-                "create another video."
+                """
+## ♻️ Recover an Existing Video
+
+Enter the original Magic Hour Project ID.
+This checks the existing project and does not
+create another video.
+"""
             )
 
             recovery_project_id = gr.Textbox(
@@ -3880,80 +3237,66 @@ with gr.Blocks(
 
 **Alpha AI — THINK BEYOND LIMITS**
 
-Alpha AI supports:
-
 ### 🧠 Artificial Intelligence
-- General AI conversations
-- Fast-response model routing
-- Low-thinking fast model configuration
+- Gemini AI conversations
+- Fast model routing
 - Adaptive response lengths
-- 500 minimum output-token allowance
-- 2,096 normal output-token allowance
-- 4,096 maximum output-token allowance
-- Streaming text responses
-- Longer detailed explanations
-- Universal Unicode emoji support
-- Country flag emoji support
+- Streaming responses
+- Unicode emoji support
+- Conversation history
 
 ### 📚 Education
 - Mathematics and science
-- Detailed explanations
-- Step-by-step answers
-- Educational diagrams
-- Biology photographs and diagrams
+- Educational explanations
+- Scientific diagrams
+- Biology images
+- Educational image search
 
-### 🌍 Visual Search
-- Automatic visual selection
-- Smart multi-query image search
-- Semantic image relevance ranking
-- Improved educational diagram search
-- Up to 10 image results per search
-- Historical and geographical photographs
-- Space and astronomy photographs
-- Animal and wildlife photographs
-- Technology and vehicle photographs
-- Relevant openly licensed photographs
-- Creator and licence attribution
-- Multiple-image gallery
+### 🌍 Real Image Search
+- Openverse image search
+- Wikimedia Commons search
+- Multi-query search
+- Concurrent search
+- Image relevance ranking
+- Educational diagram search
+- Creator attribution
+- Licence information
+- Inline images in AI Chat
 
 ### 🎨 Image Generation
 - Cloudflare FLUX image generation
 
+### 🧩 Image Editing
+- Combine up to three images
+- Download merged images
+
 ### 🎬 Video Generation
-- Magic Hour text-to-video generation
-- Magic Hour image-to-video generation
-- Video project recovery
-- Video credit estimation
-- Magic Hour account checking
+- Magic Hour text-to-video
+- Magic Hour image-to-video
+- Video recovery
+- Credit estimation
+- Account checking
 - MP4 downloads
 
 ### 💬 Chat History
-- Persistent SQLite conversation history
+- SQLite conversation storage
 - Create conversations
-- Restore previous conversations
+- Restore conversations
 - Rename conversations
 - Delete conversations
 
-Mathematics, physics and chemistry study questions
-remain text-only.
-
-Normal AI Chat does not automatically generate
-AI images or videos.
-
-**Powered by:**
-
+### ⚙️ Technologies
 - Google Gemini
 - Openverse
+- Wikimedia Commons
 - Python
 - Pillow
 - Cloudflare Workers AI
 - Magic Hour
-
-Openverse images retain their creator and licence
-information.
+- Gradio
 
 **THINK BEYOND LIMITS. 🌌**
-                """
+"""
             )
 
 
